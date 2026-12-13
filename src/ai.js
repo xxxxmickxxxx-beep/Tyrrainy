@@ -715,10 +715,11 @@ function jobsBuildValue(g, c, b) {
   }
   const worked = g.jobs(c).tiles;
   for (const k of GOOD_DOUBLER[b] || []) {
-    if (k === 'food') v += worked.filter(t => g.tileYield(t) === 'food').length; // +1 food a worked farm
+    if (k === 'food') { if (c.specialty === 'plains') v += worked.filter(t => g.tileYield(t) === 'food').length; } // +1 food a worked farm
     else v += worked.filter(t => g.tileYield(t) === k).length * g.goodValue(pid, k);
   }
   if (B.pop) v += B.pop * 0.4; // a one-off store of food
+  if (b === 'granary') v += Math.min(5, g.players[pid].lastFoodSpoiled || 0) * 0.3; // a bigger food store, worth it while food spoils
   if (B.gold) v += B.gold * 0.5;
   if (b === 'market') v += Math.floor(c.level / 2) * 0.4 + 1;
   if (B.calm) v += g.unrest(c).net > -2 ? B.calm : B.calm * 0.2;

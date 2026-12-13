@@ -336,7 +336,7 @@ const BUILDINGS = {
   courthouse:   { name: 'Courthouse', cost: 5, calm: 1, desc: '-1 unrest pressure.' },
   amphitheater: { name: 'Amphitheater', cost: 9, tech: 'masonry', calm: 2, desc: '-2 unrest pressure.', needs: { stone: 2 } },
   temple:       { name: 'Shrine', cost: 8, tech: 'philosophy', calm: 2, desc: '+1 pop, +1 gold, +2 knowledge, -2 unrest. Integration twice as fast.', needs: { stone: 1 } },
-  granary:      { name: 'Granary', cost: 6, special: 'plains', desc: '+2 pop; doubles the city\'s food.' , pop: 2, needs: { timber: 1 } },
+  granary:      { name: 'Granary', cost: 6, special: 'plains', anyCityJobs: true, desc: '+2 pop; doubles the city\'s food.' , pop: 2, needs: { timber: 1 } },
   watchtower:   { name: 'Watchtower', cost: 5, special: 'hilltop', desc: '+2 vision, city defense +50%; doubles the city\'s stone.', needs: { stone: 1 } },
   harbor:       { name: 'Harbor', cost: 7, special: 'coastal', desc: '+2 gold per turn.', gold: 2, needs: { timber: 2 } },
   market:       { name: 'Market', cost: 8, special: 'riverside', desc: '+1 gold per 2 city levels, +2 knowledge.', needs: { stone: 1 } },
@@ -2766,7 +2766,7 @@ const jobsMethods = {
     if (!g) return out;
     const base = tl.imp === 'bigfarm' ? 'farm' : tl.imp;
     if (g === 'food') {
-      out.food = Math.max(1, B.food || 0) + this.improvePop(t, base) + (c?.buildings.includes('granary') ? 1 : 0);
+      out.food = Math.max(1, B.food || 0) + this.improvePop(t, base) + (c?.specialty === 'plains' && c.buildings.includes('granary') ? 1 : 0);
     } else { out.good = g; out.n = 1; }
     const TI = TILE_INPUTS[tl.imp];
     const fed = tl.fedTurn >= this.turn - 1 ? tl.fed : null;
@@ -3100,7 +3100,7 @@ const jobsMethods = {
     let v;
     const fw = (c.lastFood ?? 0) <= 2 ? 1 : 0.6; // food counts for more where the surplus is thin
     if (I.upgradeOf) v = (TILE_INPUTS[k]?.food || 0) * this.expectFed(c.owner, k) * fw;
-    else if (g === 'food') v = Math.max(0, Math.max(1, B.food || 0) + this.improvePop(t, k) + (c.buildings.includes('granary') ? 1 : 0) - bareFood) * fw;
+    else if (g === 'food') v = Math.max(0, Math.max(1, B.food || 0) + this.improvePop(t, k) + (c.specialty === 'plains' && c.buildings.includes('granary') ? 1 : 0) - bareFood) * fw;
     else v = this.goodValue(c.owner, g) * 0.8 * (1 + 0.5 * this.expectFed(c.owner, k));
     if (!this.jobs(c).tiles.includes(t)) v *= 0.5;
     return v;
@@ -3498,9 +3498,9 @@ class Game {
     const lim = this.buildBlock(city);
     if (lim) return { ok: false, why: lim };
     if (this.rioting(city) && !B.calm) return { ok: false, why: 'City is rioting (only compliance buildings)' };
-    if (B.special && B.special !== city.specialty) return { ok: false, why: 'Wrong specialty' };
+    if (!this.specialOk(city, b)) return { ok: false, why: 'Wrong specialty' };
     if (B.tech && !this.has(city.owner, B.tech)) return { ok: false, why: 'Requires ' + TECHS[B.tech].name };
-    if (B.special && this.affinity(city) >= 3) return { ok: false, why: 'Alien culture — integrate first' };
+    if (B.special && B.special === city.specialty && this.affinity(city) >= 3) return { ok: false, why: 'Alien culture — integrate first' };
     const goods = this.canPay(city.owner, B.needs, city);
     if (!goods.ok) return goods;
     return this.workCheck(city, this.buildingCost(city, b));
@@ -3549,8 +3549,14 @@ class Game {
   buildable(city) {
     return Object.keys(BUILDINGS).filter(b => {
       const B = BUILDINGS[b];
-      return !city.buildings.includes(b) && (!B.special || B.special === city.specialty) && (!B.jobsOnly || this.jobsOn?.());
+      return !city.buildings.includes(b) && this.specialOk(city, b) && (!B.jobsOnly || this.jobsOn?.());
     });
+  }
+  // Specialty buildings belong to cities of that specialty. Under jobs, any city may build a Granary
+  // for its food store; only plains cities get its farm bonus.
+  specialOk(city, b) {
+    const B = BUILDINGS[b];
+    return !B.special || B.special === city.specialty || (B.anyCityJobs && this.jobsOn?.());
   }
   build(city, b) {
     const chk = this.canBuild(city, b);
@@ -5830,10 +5836,11 @@ function jobsBuildValue(g, c, b) {
   }
   const worked = g.jobs(c).tiles;
   for (const k of GOOD_DOUBLER[b] || []) {
-    if (k === 'food') v += worked.filter(t => g.tileYield(t) === 'food').length; // +1 food a worked farm
+    if (k === 'food') { if (c.specialty === 'plains') v += worked.filter(t => g.tileYield(t) === 'food').length; } // +1 food a worked farm
     else v += worked.filter(t => g.tileYield(t) === k).length * g.goodValue(pid, k);
   }
   if (B.pop) v += B.pop * 0.4; // a one-off store of food
+  if (b === 'granary') v += Math.min(5, g.players[pid].lastFoodSpoiled || 0) * 0.3; // a bigger food store, worth it while food spoils
   if (B.gold) v += B.gold * 0.5;
   if (b === 'market') v += Math.floor(c.level / 2) * 0.4 + 1;
   if (B.calm) v += g.unrest(c).net > -2 ? B.calm : B.calm * 0.2;
@@ -8546,7 +8553,7 @@ function showHelp() {
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
   <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
-  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 3 unrest for comforts and 2 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary, which any city can build; plains cities also get +1 food per worked farm from theirs); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 5 unrest for comforts and 4 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
   <li>Your unit cap is the sum of (city level + 1). ${game?.jobsOn?.() ? 'In the jobs economy units cost no gold: they eat food (see above).' : 'Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.'}</li></ul>
   <h3>Labor</h3>

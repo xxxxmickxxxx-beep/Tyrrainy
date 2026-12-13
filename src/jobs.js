@@ -70,7 +70,7 @@ export const jobsMethods = {
     if (!g) return out;
     const base = tl.imp === 'bigfarm' ? 'farm' : tl.imp;
     if (g === 'food') {
-      out.food = Math.max(1, B.food || 0) + this.improvePop(t, base) + (c?.buildings.includes('granary') ? 1 : 0);
+      out.food = Math.max(1, B.food || 0) + this.improvePop(t, base) + (c?.specialty === 'plains' && c.buildings.includes('granary') ? 1 : 0);
     } else { out.good = g; out.n = 1; }
     const TI = TILE_INPUTS[tl.imp];
     const fed = tl.fedTurn >= this.turn - 1 ? tl.fed : null;
@@ -404,7 +404,7 @@ export const jobsMethods = {
     let v;
     const fw = (c.lastFood ?? 0) <= 2 ? 1 : 0.6; // food counts for more where the surplus is thin
     if (I.upgradeOf) v = (TILE_INPUTS[k]?.food || 0) * this.expectFed(c.owner, k) * fw;
-    else if (g === 'food') v = Math.max(0, Math.max(1, B.food || 0) + this.improvePop(t, k) + (c.buildings.includes('granary') ? 1 : 0) - bareFood) * fw;
+    else if (g === 'food') v = Math.max(0, Math.max(1, B.food || 0) + this.improvePop(t, k) + (c.specialty === 'plains' && c.buildings.includes('granary') ? 1 : 0) - bareFood) * fw;
     else v = this.goodValue(c.owner, g) * 0.8 * (1 + 0.5 * this.expectFed(c.owner, k));
     if (!this.jobs(c).tiles.includes(t)) v *= 0.5;
     return v;

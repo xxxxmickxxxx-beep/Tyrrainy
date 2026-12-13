@@ -391,9 +391,9 @@ export class Game {
     const lim = this.buildBlock(city);
     if (lim) return { ok: false, why: lim };
     if (this.rioting(city) && !B.calm) return { ok: false, why: 'City is rioting (only compliance buildings)' };
-    if (B.special && B.special !== city.specialty) return { ok: false, why: 'Wrong specialty' };
+    if (!this.specialOk(city, b)) return { ok: false, why: 'Wrong specialty' };
     if (B.tech && !this.has(city.owner, B.tech)) return { ok: false, why: 'Requires ' + TECHS[B.tech].name };
-    if (B.special && this.affinity(city) >= 3) return { ok: false, why: 'Alien culture — integrate first' };
+    if (B.special && B.special === city.specialty && this.affinity(city) >= 3) return { ok: false, why: 'Alien culture — integrate first' };
     const goods = this.canPay(city.owner, B.needs, city);
     if (!goods.ok) return goods;
     return this.workCheck(city, this.buildingCost(city, b));
@@ -442,8 +442,14 @@ export class Game {
   buildable(city) {
     return Object.keys(BUILDINGS).filter(b => {
       const B = BUILDINGS[b];
-      return !city.buildings.includes(b) && (!B.special || B.special === city.specialty) && (!B.jobsOnly || this.jobsOn?.());
+      return !city.buildings.includes(b) && this.specialOk(city, b) && (!B.jobsOnly || this.jobsOn?.());
     });
+  }
+  // Specialty buildings belong to cities of that specialty. Under jobs, any city may build a Granary
+  // for its food store; only plains cities get its farm bonus.
+  specialOk(city, b) {
+    const B = BUILDINGS[b];
+    return !B.special || B.special === city.specialty || (B.anyCityJobs && this.jobsOn?.());
   }
   build(city, b) {
     const chk = this.canBuild(city, b);
