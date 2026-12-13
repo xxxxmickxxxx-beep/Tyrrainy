@@ -698,10 +698,10 @@ export class Renderer {
         }
       }
       // pop pips
-      const need = c.level + 1;
+      const { need, filled } = g.growthPips(c);
       const pw = Math.min(6, (tw - 8) / need);
       for (let k = 0; k < need; k++) {
-        ctx.fillStyle = k < c.pop ? '#7ddc6a' : 'rgba(255,255,255,0.25)';
+        ctx.fillStyle = k < filled ? '#7ddc6a' : 'rgba(255,255,255,0.25)';
         ctx.fillRect(x - (need * pw) / 2 + k * pw + 0.5, ly + fs * 0.45, pw - 1, 3);
       }
     }

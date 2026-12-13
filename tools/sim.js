@@ -7,7 +7,7 @@ const args = Object.fromEntries(process.argv.slice(2).map(a => a.split('=')));
 const games = +(args.games || 1);
 for (let k = 0; k < games; k++) {
   const t0 = Date.now();
-  const g = Game.create({ size: args.size || 'medium', players: +(args.players || 6), humans: 0, seed: (args.seed || 'sim') + k, mapType: args.type || 'continents', turnLimit: +(args.turns || 80) });
+  const g = Game.create({ economy: args.economy || 'classic', size: args.size || 'medium', players: +(args.players || 6), humans: 0, seed: (args.seed || 'sim') + k, mapType: args.type || 'continents', turnLimit: +(args.turns || 80) });
   const st = { revolts: 0, fest: 0, backfire: 0, insurg: 0, joins: [], byTemper: {} };
   g.listeners.push((t, d) => {
     if (t === 'attack') {
@@ -35,9 +35,32 @@ for (let k = 0; k < games; k++) {
     if (t === 'log' && /Insurgents/.test(d.msg)) st.insurg++;
     if (t === 'log' && /refuses .*terms|will not be robbed/.test(d.msg)) st.refused = (st.refused || 0) + 1;
   });
+  // economy measures, sampled at each new round (phase 0 baseline; compare classic vs jobs rules)
+  const samples = [];
+  let lastTurn = g.turn;
+  const sample = () => {
+    const live = g.contenders().filter(p => !p.rebel && g.cities.some(c => c.owner === p.id));
+    const cs = g.cities.filter(c => live.some(p => p.id === c.owner));
+    const med = a => { const b = [...a].sort((x, y) => x - y); return b.length ? b[Math.floor(b.length / 2)] : 0; };
+    samples.push({
+      turn: g.turn, cities: cs.length,
+      avgLv: cs.length ? cs.reduce((a, c) => a + c.level, 0) / cs.length : 0,
+      maxLv: Math.max(0, ...cs.map(c => c.level)),
+      atCap: cs.filter(c => (c.labor || 0) >= g.laborCap(c) - 0.5).length,
+      hungry: cs.filter(c => c.hunger > 0.3).length,
+      lostGoods: live.reduce((a, p) => a + (p.lastOverflow || 0), 0),
+      unsupplied: live.reduce((a, p) => a + Object.keys(p.unsupplied || {}).length, 0),
+      gold: med(live.map(p => p.gold)), techs: live.length ? live.reduce((a, p) => a + p.techs.length, 0) / live.length : 0,
+      idle: g.settings.economy === 'jobs' ? cs.reduce((a, c) => a + g.laborers(c), 0) : null,
+    });
+  };
   let steps = 0;
   const boost = +(args.boost || 0); // test runaway behaviour: tribe 0 gets free gold each turn
-  while (!g.winner && steps < 5000) { if (boost && g.current === 0) g.players[0].gold += boost; runAI(g, g.current); g.endTurn(); steps++; }
+  while (!g.winner && steps < 5000) {
+    if (boost && g.current === 0) g.players[0].gold += boost;
+    runAI(g, g.current); g.endTurn(); steps++;
+    if (g.turn !== lastTurn) { lastTurn = g.turn; if (g.turn % 10 === 0) sample(); }
+  }
   console.log(`game ${k}: turn ${g.turn} winner ${g.winner && g.players[g.winner.pid].name} (${g.winner?.how}) in ${Date.now() - t0}ms`);
   console.log(`  revolts=${st.revolts} insurgents=${st.insurg} festivals=${st.fest} backfired=${st.backfire} razed=${st.razed || 0}(chosen ${st.chosen || 0}) improvementsDestroyed=${st.impLost || 0} buildingLossEvents=${st.bldLost || 0} rebellions=${st.rebellions || 0} rebelCities=${g.cities.filter(c => g.players[c.owner].rebel).length}`);
   const rel = { war: 0, truce: 0, peace: 0, alliance: 0, vassal: 0 }; const live = g.contenders();
@@ -59,6 +82,9 @@ for (let k = 0; k < games; k++) {
   console.log(`  share of attacks on leader while dominant, by temperament: ` + Object.entries(st.byTemper).map(([k, v]) => `${k} ${Math.round(100 * v.leader / Math.max(1, v.leader + v.other))}% (${v.leader + v.other})`).join(', '));
   const subs = [0, 0, 0, 0]; for (const c of g.cities) subs[c.subsidy || 0]++;
   console.log(`  subsidy tiers at end (none/relief/dole/patronage): ${subs.join('/')}`);
+  console.log(`  economy (${g.settings.economy || 'classic'}): turn cities avgLv maxLv laborCap hungry goodsLost unsupplied goldMed techs${g.settings.economy === 'jobs' ? ' laborers' : ''}`);
+  for (const s of samples) console.log(`    T${String(s.turn).padStart(3)} ${String(s.cities).padStart(3)} ${s.avgLv.toFixed(2).padStart(5)} ${String(s.maxLv).padStart(3)} ${String(s.atCap).padStart(3)} ${String(s.hungry).padStart(3)} ${String(s.lostGoods).padStart(4)} ${String(s.unsupplied).padStart(3)} ${String(s.gold).padStart(5)} ${s.techs.toFixed(1).padStart(5)}${s.idle != null ? String(s.idle).padStart(5) : ''}`);
+  if (args.json) console.log('JSON ' + JSON.stringify({ seed: (args.seed || 'sim') + k, samples }));
   for (const p of g.players) {
     const cs = g.cities.filter(c => c.owner === p.id);
     if (p.rebel && !cs.length) continue;

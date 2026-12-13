@@ -43,7 +43,9 @@ export const economyMethods = {
   },
   cityProduction(city) {
     const out = {};
-    for (const t of this.cityTiles(city)) {
+    // jobs economy: only worked tiles yield, and food is eaten in the city before any is sent on
+    const tiles = this.jobsOn?.() ? this.jobs(city).tiles.filter(t => this.tileYield(t) !== 'food') : this.cityTiles(city);
+    for (const t of tiles) {
       const g = this.tileYield(t);
       if (g) out[g] = (out[g] || 0) + 1;
     }
@@ -128,9 +130,11 @@ export const economyMethods = {
       st[k] = v;
       if (pl.unsupplied[k] && !was[k]) this.addLog(`${pl.name} has run out of ${STRATEGIC[k].name.toLowerCase()}: units that need it are unsupplied.`, pid);
     }
-    const eaten = this.feedCities(pid);
+    const eaten = this.jobsOn?.() ? this.feedAndGrow(pid) : this.feedCities(pid);
     const lux = this.supplyLuxuries(pid);
-    for (const k of GOOD_KEYS) st[k] = Math.min(cap, st[k]);
+    let lost = 0;
+    for (const k of GOOD_KEYS) { if (st[k] > cap) lost += st[k] - cap; st[k] = Math.min(cap, st[k]); }
+    pl.lastOverflow = lost;
     pl.lastProd = prod;
     pl.lastMade = made;
     pl.lastNeed = need;
@@ -141,7 +145,10 @@ export const economyMethods = {
   // ---- sustenance: cities of level 3+ eat (level - 2) food a turn. Connected cities eat from
   // the stockpile; cut-off cities only what they grow themselves. Hungry cities stop growing
   // and grow restless.
-  foodDemand(city) { return Math.max(0, city.level - (this.hasGrand?.(city.owner, 'granaries') ? 3 : 2)); },
+  foodDemand(city) {
+    if (this.jobsOn?.()) return Math.max(0, -(city.lastFood ?? 0)); // what it must draw from the stockpile
+    return Math.max(0, city.level - (this.hasGrand?.(city.owner, 'granaries') ? 3 : 2));
+  },
   feedCities(pid) {
     const st = this.stock(pid);
     const conn = this.connectedCities(pid);
@@ -191,8 +198,9 @@ export const economyMethods = {
     const out = {};
     const conn = this.connectedCities(pid);
     for (const [prod, R] of Object.entries(RECIPES)) {
-      const n = this.cities.filter(c => c.owner === pid && conn.has(c.id) && c.buildings.includes(R.building)).length;
-      if (n) out[prod] = n * R.rate;
+      const cs = this.cities.filter(c => c.owner === pid && conn.has(c.id) && c.buildings.includes(R.building));
+      const n = this.jobsOn?.() ? cs.reduce((a, c) => a + (c.jobs?.staff?.[R.building] || 0), 0) : cs.length * R.rate; // jobs: one conversion per worker
+      if (n) out[prod] = n;
     }
     return out;
   },

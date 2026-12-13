@@ -751,9 +751,13 @@ function spend(g, pid, prof) {
         for (const k of g.improvementsFor(pid, t)) {
           const chk = g.canImprove(pid, t, k);
           if (!chk.ok) continue;
-          let v = g.improvePop(t, k) / IMPROVEMENTS[k].cost;
-          const yg = impYield(k, g.tiles[t].res);
-          if (yg) v += Math.max(goodHunger(g, pid, yg), INPUT_GOODS.has(yg) ? 0.5 : 0) / IMPROVEMENTS[k].cost; // raw metal sells even unused
+          let v;
+          if (g.jobsOn()) v = g.improveJobValue(t, k) / IMPROVEMENTS[k].cost; // jobs economy: worth only what a citizen can work
+          else {
+            v = g.improvePop(t, k) / IMPROVEMENTS[k].cost;
+            const yg = impYield(k, g.tiles[t].res);
+            if (yg) v += Math.max(goodHunger(g, pid, yg), INPUT_GOODS.has(yg) ? 0.5 : 0) / IMPROVEMENTS[k].cost; // raw metal sells even unused
+          }
           if (v > bestV) { bestV = v; bestImp = [t, k]; }
         }
       }

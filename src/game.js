@@ -13,6 +13,7 @@ import { vassalMethods } from './vassals.js';
 import { upkeepMethods } from './upkeep.js';
 import { projectMethods } from './projects.js';
 import { subjectMethods } from './subjects.js';
+import { jobsMethods, SLOTS } from './jobs.js';
 import { ROOTS, LAND_BASE, joinName, combining, cleanBase, pickColors, offshootColors } from './culture.js';
 
 const INTEGRATION_TURNS = 10;
@@ -228,6 +229,11 @@ export class Game {
   }
 
   addPop(city, n) {
+    if (this.jobsOn()) { // one-off grants become stored food: n/(level+1) of the next level, as before
+      city.food = (city.food || 0) + Math.round(n * this.growthNeed(city) / (city.level + 1));
+      this.tryGrow(city);
+      return;
+    }
     city.pop += n;
     let leveled = false;
     while (city.pop >= city.level + 1 && !(city.hunger > 0.3)) {
@@ -258,6 +264,7 @@ export class Game {
       if (B.gold) g += B.gold;
       if (b === 'temple') g += 1;
       if (b === 'market') g += Math.floor(city.level / 2);
+      if (SLOTS[b]?.gold) g += SLOTS[b].gold * this.staffOf(city, b);
     }
     const tiles = this.cityTiles(city);
     g -= this.occupation(city).lost;
@@ -383,7 +390,8 @@ export class Game {
   buildingCost(city, b) { return BUILDINGS[b].cost; }
   // ---- labor: each city's local making power (gold-role pass, phase 2)
   laborRate(city) {
-    let r = 2 + city.level + (city.capital ? 1 : 0);
+    // jobs economy: laborers give 1 each, everyone else a third (they still lend a hand)
+    let r = 2 + (this.jobsOn() ? this.laborers(city) + Math.floor((city.level - this.laborers(city)) / 3) : city.level) + (city.capital ? 1 : 0);
     if (city.buildings.includes(SPECIALTY[city.specialty].building)) r += 1;
     if (city.hunger > 0.3) r = Math.ceil(r / 2);
     return r;
@@ -1178,9 +1186,14 @@ export class Game {
     const pop = this.improvePop(i, k);
     this.payWork(this.cityById(tl.ownerCity), chk);
     if (I.consume) tl.res = null; else tl.imp = k;
-    tl.impPop = pop;
     const city = this.cityById(tl.ownerCity);
-    if (city) this.addPop(city, pop);
+    if (this.jobsOn() && !I.consume) {
+      tl.impPop = 0; // under the jobs economy a lasting improvement raises what the tile yields when worked
+      if (city) this.assignJobs(city);
+    } else {
+      tl.impPop = pop;
+      if (city) this.addPop(city, pop);
+    }
     this.emit('improve', { idx: i, k });
     return { ok: true };
   }
@@ -1211,6 +1224,10 @@ export class Game {
     if (mine.some(c => c.capital)) parts.push(['Capital', 1]);
     const halls = mine.reduce((a, c) => a + (c.buildings.includes('temple') ? 2 : 0) + (c.buildings.includes('market') ? 2 : 0), 0);
     if (halls) parts.push(['Shrines & Markets', halls]);
+    if (this.jobsOn()) {
+      const sch = mine.reduce((a, c) => a + Object.keys(SLOTS).reduce((b, k) => b + (SLOTS[k].knowledge || 0) * this.staffOf(c, k), 0), 0);
+      if (sch) parts.push(['Scholars', sch]);
+    }
     let ideas = 0;
     for (const r of this.routesOf?.(pid) || []) {
       if (r.last?.blocked) continue;
@@ -1433,6 +1450,7 @@ export class Game {
     const oldName = this.players[old].name;
     c.owner = pid;
     c.pop = 0;
+    c.food = 0; c.pins = undefined; c.focus = undefined; c.jobs = undefined;
     c.held = 0;
     c.adapt = 0;
     c.capital = false;
@@ -1732,6 +1750,7 @@ export class Game {
   // ------------------------------------------------------------ turns
   startTurn() {
     const pl = this.players[this.current];
+    if (this.jobsOn()) this.reassignAll(pl.id); // the governor sets this turn's jobs
     // income
     for (const c of this.cities) if (c.owner === pl.id) c.labor = Math.min(this.laborCap(c), (c.labor || 0) + this.laborRate(c));
     this.collectGoods(pl.id);
@@ -1903,4 +1922,4 @@ export class Game {
   }
 }
 
-Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, projectMethods, subjectMethods);
+Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, projectMethods, subjectMethods, jobsMethods);

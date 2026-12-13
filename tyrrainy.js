@@ -1206,7 +1206,9 @@ const economyMethods = {
   },
   cityProduction(city) {
     const out = {};
-    for (const t of this.cityTiles(city)) {
+    // jobs economy: only worked tiles yield, and food is eaten in the city before any is sent on
+    const tiles = this.jobsOn?.() ? this.jobs(city).tiles.filter(t => this.tileYield(t) !== 'food') : this.cityTiles(city);
+    for (const t of tiles) {
       const g = this.tileYield(t);
       if (g) out[g] = (out[g] || 0) + 1;
     }
@@ -1291,9 +1293,11 @@ const economyMethods = {
       st[k] = v;
       if (pl.unsupplied[k] && !was[k]) this.addLog(`${pl.name} has run out of ${STRATEGIC[k].name.toLowerCase()}: units that need it are unsupplied.`, pid);
     }
-    const eaten = this.feedCities(pid);
+    const eaten = this.jobsOn?.() ? this.feedAndGrow(pid) : this.feedCities(pid);
     const lux = this.supplyLuxuries(pid);
-    for (const k of GOOD_KEYS) st[k] = Math.min(cap, st[k]);
+    let lost = 0;
+    for (const k of GOOD_KEYS) { if (st[k] > cap) lost += st[k] - cap; st[k] = Math.min(cap, st[k]); }
+    pl.lastOverflow = lost;
     pl.lastProd = prod;
     pl.lastMade = made;
     pl.lastNeed = need;
@@ -1304,7 +1308,10 @@ const economyMethods = {
   // ---- sustenance: cities of level 3+ eat (level - 2) food a turn. Connected cities eat from
   // the stockpile; cut-off cities only what they grow themselves. Hungry cities stop growing
   // and grow restless.
-  foodDemand(city) { return Math.max(0, city.level - (this.hasGrand?.(city.owner, 'granaries') ? 3 : 2)); },
+  foodDemand(city) {
+    if (this.jobsOn?.()) return Math.max(0, -(city.lastFood ?? 0)); // what it must draw from the stockpile
+    return Math.max(0, city.level - (this.hasGrand?.(city.owner, 'granaries') ? 3 : 2));
+  },
   feedCities(pid) {
     const st = this.stock(pid);
     const conn = this.connectedCities(pid);
@@ -1354,8 +1361,9 @@ const economyMethods = {
     const out = {};
     const conn = this.connectedCities(pid);
     for (const [prod, R] of Object.entries(RECIPES)) {
-      const n = this.cities.filter(c => c.owner === pid && conn.has(c.id) && c.buildings.includes(R.building)).length;
-      if (n) out[prod] = n * R.rate;
+      const cs = this.cities.filter(c => c.owner === pid && conn.has(c.id) && c.buildings.includes(R.building));
+      const n = this.jobsOn?.() ? cs.reduce((a, c) => a + (c.jobs?.staff?.[R.building] || 0), 0) : cs.length * R.rate; // jobs: one conversion per worker
+      if (n) out[prod] = n;
     }
     return out;
   },
@@ -2374,8 +2382,270 @@ const subjectMethods = {
   },
 };
 
+// ---- src/jobs.js ----
+// Citizens and jobs (economy option "jobs"). A city's level is its headcount. Each citizen
+// works an improved tile, staffs a building slot, or labors. Cities grow from surplus food
+// instead of from improvements. A governor assigns the jobs every turn: the city's own needs
+// first (no starvation, then growth), then the realm's shortages, then labor and value.
+// The player steers with a focus and by pinning jobs; the AI and subjects use the same
+// governor. Mixed into Game.prototype. With the "classic" economy none of this runs.
+
+
+
+// Building slots: workshops run only as fast as they are staffed (1 conversion per worker);
+// a Shrine's scholar and a Market's clerk add knowledge or gold on top of the building's own.
+const SLOTS = {
+  bronzeworks: { n: 2, job: 'Smith', makes: 'bronze' },
+  bloomery: { n: 2, job: 'Smith', makes: 'iron' },
+  weaver: { n: 2, job: 'Weaver', makes: 'cloth' },
+  temple: { n: 1, job: 'Scholar', knowledge: 2 },
+  market: { n: 1, job: 'Clerk', gold: 2 },
+};
+// How each focus weighs the kinds of work. The laborer's worth is wLabor; anything the
+// governor values lower than that, it leaves to labor.
+const FOCUS = {
+  balanced: { name: 'Balanced', wFood: 1, wGoods: 1, wLabor: 1, wGold: 0.8, wKnow: 0.8, surplus: 3 },
+  growth: { name: 'Growth', wFood: 2, wGoods: 0.7, wLabor: 0.8, wGold: 0.5, wKnow: 0.5, surplus: 6 },
+  goods: { name: 'Goods', wFood: 0.8, wGoods: 2, wLabor: 0.8, wGold: 0.5, wKnow: 0.5, surplus: 1 },
+  labor: { name: 'Labor', wFood: 0.6, wGoods: 0.6, wLabor: 2, wGold: 0.5, wKnow: 0.5, surplus: 1 },
+  gold: { name: 'Gold', wFood: 0.8, wGoods: 0.7, wLabor: 0.8, wGold: 2, wKnow: 1, surplus: 2 },
+  knowledge: { name: 'Knowledge', wFood: 0.8, wGoods: 0.7, wLabor: 0.8, wGold: 1, wKnow: 2, surplus: 2 },
+};
+const CENTER_FOOD = 3; // the city's own tile feeds three citizens
+const STARVE_TURNS = 3; // turns of hunger before a citizen is lost
+
+const jobsMethods = {
+  jobsOn() { return this.settings?.economy === 'jobs'; },
+  // Each level costs more food than the last, so cities keep growing but slow down.
+  growthNeed(c) { return Math.round(1 + c.level + 0.75 * c.level * c.level); },
+  // Food a worked tile yields: 1 + the tile's quality (what an improvement used to grant as pop),
+  // +1 with a Granary.
+  tileFood(c, t) {
+    const tl = this.tiles[t];
+    if (this.tileYield(t) !== 'food') return 0;
+    return 1 + this.improvePop(t, tl.imp) + (c.buildings.includes('granary') ? 1 : 0);
+  },
+  // Improved tiles in this city's land that yield something now.
+  workable(c) { return this.cityTiles(c).filter(t => t !== c.idx && this.tiles[t].imp && this.tileYield(t)); },
+  slotsIn(c) { return c.buildings.filter(b => SLOTS[b]); },
+  jobs(c) {
+    const key = this.jobsKey(c);
+    if (!c.jobs || c.jobs.key !== key) this.assignJobs(c);
+    return c.jobs;
+  },
+  jobsKey(c) {
+    const w = this.workable(c);
+    return `${c.owner}|${c.level}|${c.buildings.length}|${w.join(',')}|${c.focus || ''}|${c.pinv || 0}`;
+  },
+  staffOf(c, b) { return this.jobsOn() ? this.jobs(c).staff[b] || 0 : 0; },
+  laborers(c) {
+    if (!this.jobsOn()) return 0;
+    const j = this.jobs(c);
+    return Math.max(0, c.level - j.tiles.length - Object.values(j.staff).reduce((a, n) => a + n, 0));
+  },
+  // A citizen eats 1; past level 5 a crowded city eats 1 more for every 2 levels.
+  foodUse(c) { return Math.max(1, c.level + Math.max(0, Math.floor((c.level - 5) / 2)) - (this.hasGrand?.(c.owner, 'granaries') ? 1 : 0)); },
+  cityFood(c) { return CENTER_FOOD + this.jobs(c).tiles.reduce((a, t) => a + this.tileFood(c, t), 0); },
+  foodSurplus(c) { return this.cityFood(c) - this.foodUse(c); },
+
+  // ---- what a unit of each kind of work is worth to this tribe now (cached per turn)
+  goodValue(pid, k) {
+    const key = this.turn + ':' + this.current;
+    this._gv = this._gv?.key === key ? this._gv : { key, v: {} };
+    const vv = (this._gv.v[pid] ||= {});
+    if (vv[k] != null) return vv[k];
+    const pl = this.players[pid];
+    const st = this.stock(pid), cap = this.stockCap(pid);
+    const made = (pl.lastProd?.[k] || 0) + (pl.lastMade?.[k] || 0);
+    let v;
+    if (st[k] >= cap - 1) v = 0.1; // it would only overflow
+    else if (this.goodDemand(pid, k) > made && st[k] < 6) v = 1.6; // the realm is short of it
+    else if (st[k] < 4) v = 1.3;
+    else if (st[k] < cap / 2) v = 1.05;
+    else v = 0.7;
+    vv[k] = v;
+    return v;
+  },
+  // Can the realm feed one more worker at this workshop?
+  inputsFor(pid, prod) {
+    const st = this.stock(pid), pl = this.players[pid];
+    return Object.keys(RECIPES[prod].inputs).every(k => st[k] + (pl.lastProd?.[k] || 0) >= 1);
+  },
+
+  // ---- the governor
+  assignJobs(c) {
+    const F = FOCUS[c.focus] || FOCUS.balanced;
+    const pid = c.owner, n = c.level;
+    const pins = c.pins || { tiles: [], staff: {} };
+    const valid = this.workable(c);
+    const tiles = [], staff = {};
+    const goodCount = {};
+    const add = t => { tiles.push(t); const g = this.tileYield(t); goodCount[g] = (goodCount[g] || 0) + 1; };
+    for (const t of pins.tiles || []) if (valid.includes(t) && tiles.length < n && !tiles.includes(t)) add(t);
+    let used = tiles.length;
+    for (const [b, k] of Object.entries(pins.staff || {})) {
+      if (!SLOTS[b] || !c.buildings.includes(b)) continue;
+      const m = Math.min(k, SLOTS[b].n, n - used);
+      if (m > 0) { staff[b] = m; used += m; }
+    }
+    const food = () => CENTER_FOOD + tiles.reduce((a, t) => a + this.tileFood(c, t), 0) - this.foodUse(c);
+    while (used < n) {
+      const s = food();
+      let best = null, bestV = F.wLabor; // a laborer is the default job
+      for (const t of valid) {
+        if (tiles.includes(t)) continue;
+        const g = this.tileYield(t);
+        let v;
+        if (g === 'food') {
+          const y = this.tileFood(c, t);
+          if (s < 0) v = 10 + y; // no starvation
+          else v = y * F.wFood * (s >= F.surplus ? 0.3 : 1);
+        } else {
+          if ((goodCount[g] || 0) >= (STRATEGIC[g].cityCap || CITY_GOOD_CAP)) continue; // the city can't use more of it
+          v = this.goodValue(pid, g) * F.wGoods;
+          if (s < 0) v *= 0.5;
+        }
+        if (v > bestV) { bestV = v; best = { t }; }
+      }
+      for (const b of this.slotsIn(c)) {
+        const S = SLOTS[b];
+        if ((staff[b] || 0) >= S.n) continue;
+        let v;
+        if (S.makes) v = this.inputsFor(pid, S.makes) ? this.goodValue(pid, S.makes) * F.wGoods * 1.1 : 0;
+        else v = S.gold ? S.gold * 0.5 * F.wGold : S.knowledge * 0.5 * F.wKnow;
+        if (s < 0) v *= 0.5;
+        if (v > bestV) { bestV = v; best = { b }; }
+      }
+      if (!best) break;
+      if (best.t != null) add(best.t); else staff[best.b] = (staff[best.b] || 0) + 1;
+      used++;
+    }
+    c.jobs = { key: this.jobsKey(c), tiles, staff };
+    return c.jobs;
+  },
+  reassignAll(pid) { for (const c of this.cities) if (c.owner === pid) this.assignJobs(c); },
+
+  // ---- player steering
+  setFocus(c, f) {
+    if (!FOCUS[f]) return { ok: false, why: 'Unknown focus' };
+    c.focus = f === 'balanced' ? undefined : f;
+    this.assignJobs(c);
+    return { ok: true };
+  },
+  // Pin a tile as worked, or unpin it (the governor may still choose it).
+  togglePinTile(c, t) {
+    c.pins = c.pins || { tiles: [], staff: {} };
+    const i = c.pins.tiles.indexOf(t);
+    if (i >= 0) c.pins.tiles.splice(i, 1);
+    else {
+      if (!this.workable(c).includes(t)) return { ok: false, why: 'Nothing to work there' };
+      const pinned = c.pins.tiles.length + Object.values(c.pins.staff).reduce((a, k) => a + k, 0);
+      if (pinned >= c.level) return { ok: false, why: `All ${c.level} citizens are already pinned` };
+      c.pins.tiles.push(t);
+    }
+    c.pinv = (c.pinv || 0) + 1;
+    this.assignJobs(c);
+    return { ok: true };
+  },
+  pinStaff(c, b, d) {
+    if (!SLOTS[b] || !c.buildings.includes(b)) return { ok: false, why: 'No such building here' };
+    c.pins = c.pins || { tiles: [], staff: {} };
+    const cur = c.pins.staff[b] || 0;
+    // pins are a floor: "+" starts from whoever already works there, so the click always adds someone
+    const base = d > 0 ? Math.max(cur, this.staffOf(c, b)) : cur;
+    const next = Math.max(0, Math.min(SLOTS[b].n, base + d));
+    const pinned = c.pins.tiles.length + Object.values(c.pins.staff).reduce((a, k) => a + k, 0) - cur + next;
+    if (pinned > c.level) return { ok: false, why: `All ${c.level} citizens are already pinned` };
+    if (next) c.pins.staff[b] = next; else delete c.pins.staff[b];
+    c.pinv = (c.pinv || 0) + 1;
+    this.assignJobs(c);
+    return { ok: true };
+  },
+  clearPins(c) { c.pins = undefined; c.pinv = (c.pinv || 0) + 1; this.assignJobs(c); return { ok: true }; },
+  pinnedTile(c, t) { return !!c.pins?.tiles?.includes(t); },
+
+  // ---- food and growth, replacing feedCities under the jobs economy
+  feedAndGrow(pid) {
+    const st = this.stock(pid);
+    const conn = this.connectedCities(pid);
+    const mine = this.cities.filter(c => c.owner === pid);
+    const need = [];
+    let exported = 0, eaten = 0;
+    for (const c of mine) {
+      const s = this.foodSurplus(c);
+      c.lastFood = s;
+      c.exported = 0; c.short = 0; c.drawn = 0;
+      if (s > 0) {
+        const share = c.focus === 'growth' ? 0 : c.focus === 'goods' ? 2 : 3;
+        const ex = conn.has(c.id) && share ? Math.floor(s / share) : 0;
+        st.food += ex; exported += ex; c.exported = ex;
+        c.food = (c.food || 0) + s - ex;
+      } else if (s < 0) need.push([c, -s]);
+    }
+    for (const [c, d] of need) {
+      const take = conn.has(c.id) ? Math.min(st.food, d) : 0;
+      st.food -= take; eaten += take;
+      let left = d - take;
+      const store = Math.min(c.food || 0, left);
+      c.food = (c.food || 0) - store; left -= store;
+      c.drawn = take;
+      c.short = left;
+    }
+    for (const c of mine) {
+      const was = c.hunger || 0;
+      const left = (c.lastFood < 0 ? c.short : 0) || 0;
+      c.hunger = left ? Math.min(1, left / this.foodUse(c)) : 0;
+      if (c.hunger > 0.3 && was <= 0.3) this.addLog(`${c.name} is going hungry.`, pid, c.idx);
+      c.starving = c.hunger > 0.3 ? (c.starving || 0) + 1 : 0;
+      if (c.starving >= STARVE_TURNS && c.level > 1) {
+        c.level--; c.starving = 0; c.food = Math.floor(this.growthNeed(c) / 2);
+        this.addLog(`${c.name} starved and shrank to level ${c.level}`, pid, c.idx);
+        this.assignJobs(c);
+      }
+      this.tryGrow(c);
+    }
+    return eaten;
+  },
+  tryGrow(c) {
+    let grew = false;
+    while ((c.food || 0) >= this.growthNeed(c) && !(c.hunger > 0.3)) {
+      c.food -= this.growthNeed(c);
+      c.level++;
+      grew = true;
+      if (c.level === 4) this.claimTerritory(c);
+    }
+    if (grew) {
+      this.addLog(`${c.name} grew to level ${c.level}`, c.owner, c.idx);
+      this.emit('levelup', c);
+      this.assignJobs(c);
+    }
+  },
+  // pop pips under a city's name: progress toward the next level
+  growthPips(c) {
+    const need = c.level + 1;
+    if (!this.jobsOn()) return { need, filled: c.pop };
+    return { need, filled: Math.min(need, Math.floor((c.food || 0) / this.growthNeed(c) * need)) };
+  },
+  // How much an improvement would be worth under the jobs economy (for the AI): its job's value
+  // if a citizen is free to work it, much less if every citizen already has a tile.
+  improveJobValue(t, k) {
+    const tl = this.tiles[t];
+    const c = this.cityById(tl.ownerCity);
+    if (!c) return 0;
+    const I = IMPROVEMENTS[k];
+    if (I.consume) return this.improvePop(t, k) * 0.8; // a one-off harvest still feeds growth
+    const g = impYield(k, tl.res);
+    if (!g) return 0;
+    let v = g === 'food' ? (1 + this.improvePop(t, k)) * 0.6 : this.goodValue(c.owner, g) * 0.8;
+    const spare = c.level + 1 - this.workable(c).length;
+    if (spare <= 0) v *= 0.3;
+    return v;
+  },
+};
+
 // ---- src/game.js ----
 // Core rules. Pure logic, no DOM — runs in the browser and in node (for sims).
+
 
 
 
@@ -2602,6 +2872,11 @@ class Game {
   }
 
   addPop(city, n) {
+    if (this.jobsOn()) { // one-off grants become stored food: n/(level+1) of the next level, as before
+      city.food = (city.food || 0) + Math.round(n * this.growthNeed(city) / (city.level + 1));
+      this.tryGrow(city);
+      return;
+    }
     city.pop += n;
     let leveled = false;
     while (city.pop >= city.level + 1 && !(city.hunger > 0.3)) {
@@ -2632,6 +2907,7 @@ class Game {
       if (B.gold) g += B.gold;
       if (b === 'temple') g += 1;
       if (b === 'market') g += Math.floor(city.level / 2);
+      if (SLOTS[b]?.gold) g += SLOTS[b].gold * this.staffOf(city, b);
     }
     const tiles = this.cityTiles(city);
     g -= this.occupation(city).lost;
@@ -2757,7 +3033,8 @@ class Game {
   buildingCost(city, b) { return BUILDINGS[b].cost; }
   // ---- labor: each city's local making power (gold-role pass, phase 2)
   laborRate(city) {
-    let r = 2 + city.level + (city.capital ? 1 : 0);
+    // jobs economy: laborers give 1 each, everyone else a third (they still lend a hand)
+    let r = 2 + (this.jobsOn() ? this.laborers(city) + Math.floor((city.level - this.laborers(city)) / 3) : city.level) + (city.capital ? 1 : 0);
     if (city.buildings.includes(SPECIALTY[city.specialty].building)) r += 1;
     if (city.hunger > 0.3) r = Math.ceil(r / 2);
     return r;
@@ -3552,9 +3829,14 @@ class Game {
     const pop = this.improvePop(i, k);
     this.payWork(this.cityById(tl.ownerCity), chk);
     if (I.consume) tl.res = null; else tl.imp = k;
-    tl.impPop = pop;
     const city = this.cityById(tl.ownerCity);
-    if (city) this.addPop(city, pop);
+    if (this.jobsOn() && !I.consume) {
+      tl.impPop = 0; // under the jobs economy a lasting improvement raises what the tile yields when worked
+      if (city) this.assignJobs(city);
+    } else {
+      tl.impPop = pop;
+      if (city) this.addPop(city, pop);
+    }
     this.emit('improve', { idx: i, k });
     return { ok: true };
   }
@@ -3585,6 +3867,10 @@ class Game {
     if (mine.some(c => c.capital)) parts.push(['Capital', 1]);
     const halls = mine.reduce((a, c) => a + (c.buildings.includes('temple') ? 2 : 0) + (c.buildings.includes('market') ? 2 : 0), 0);
     if (halls) parts.push(['Shrines & Markets', halls]);
+    if (this.jobsOn()) {
+      const sch = mine.reduce((a, c) => a + Object.keys(SLOTS).reduce((b, k) => b + (SLOTS[k].knowledge || 0) * this.staffOf(c, k), 0), 0);
+      if (sch) parts.push(['Scholars', sch]);
+    }
     let ideas = 0;
     for (const r of this.routesOf?.(pid) || []) {
       if (r.last?.blocked) continue;
@@ -3807,6 +4093,7 @@ class Game {
     const oldName = this.players[old].name;
     c.owner = pid;
     c.pop = 0;
+    c.food = 0; c.pins = undefined; c.focus = undefined; c.jobs = undefined;
     c.held = 0;
     c.adapt = 0;
     c.capital = false;
@@ -4106,6 +4393,7 @@ class Game {
   // ------------------------------------------------------------ turns
   startTurn() {
     const pl = this.players[this.current];
+    if (this.jobsOn()) this.reassignAll(pl.id); // the governor sets this turn's jobs
     // income
     for (const c of this.cities) if (c.owner === pl.id) c.labor = Math.min(this.laborCap(c), (c.labor || 0) + this.laborRate(c));
     this.collectGoods(pl.id);
@@ -4277,7 +4565,7 @@ class Game {
   }
 }
 
-Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, projectMethods, subjectMethods);
+Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, projectMethods, subjectMethods, jobsMethods);
 
 // ---- src/ai.js ----
 // Computer opponents. Greedy heuristics, fast enough for 8 tribes on huge maps.
@@ -5033,9 +5321,13 @@ function spend(g, pid, prof) {
         for (const k of g.improvementsFor(pid, t)) {
           const chk = g.canImprove(pid, t, k);
           if (!chk.ok) continue;
-          let v = g.improvePop(t, k) / IMPROVEMENTS[k].cost;
-          const yg = impYield(k, g.tiles[t].res);
-          if (yg) v += Math.max(goodHunger(g, pid, yg), INPUT_GOODS.has(yg) ? 0.5 : 0) / IMPROVEMENTS[k].cost; // raw metal sells even unused
+          let v;
+          if (g.jobsOn()) v = g.improveJobValue(t, k) / IMPROVEMENTS[k].cost; // jobs economy: worth only what a citizen can work
+          else {
+            v = g.improvePop(t, k) / IMPROVEMENTS[k].cost;
+            const yg = impYield(k, g.tiles[t].res);
+            if (yg) v += Math.max(goodHunger(g, pid, yg), INPUT_GOODS.has(yg) ? 0.5 : 0) / IMPROVEMENTS[k].cost; // raw metal sells even unused
+          }
           if (v > bestV) { bestV = v; bestImp = [t, k]; }
         }
       }
@@ -5782,10 +6074,10 @@ class Renderer {
         }
       }
       // pop pips
-      const need = c.level + 1;
+      const { need, filled } = g.growthPips(c);
       const pw = Math.min(6, (tw - 8) / need);
       for (let k = 0; k < need; k++) {
-        ctx.fillStyle = k < c.pop ? '#7ddc6a' : 'rgba(255,255,255,0.25)';
+        ctx.fillStyle = k < filled ? '#7ddc6a' : 'rgba(255,255,255,0.25)';
         ctx.fillRect(x - (need * pw) / 2 + k * pw + 0.5, ly + fs * 0.45, pw - 1, 3);
       }
     }
@@ -5883,6 +6175,7 @@ class Renderer {
 
 
 
+
 const $ = (id) => document.getElementById(id);
 const SAVE_KEY = 'tyrrainy-save-v1';
 
@@ -5921,6 +6214,7 @@ function startNew(watch) {
     turnLimit: +$('optTurns').value,
     rebelControl: watch ? 'ai' : $('optRebels').value,
     techUpkeep: $('optUpkeep').value !== 'off',
+    economy: $('optEconomy').value,
     seed: $('optSeed').value.trim() || undefined,
   };
   const g = Game.create(opts);
@@ -5990,7 +6284,7 @@ function onEvent(type, d) {
   } else if (type === 'wonder') {
     toast(`${game.players[d.city.owner].name} completed the ${WONDERS[d.w].name}!`);
   } else if (type === 'improve') {
-    if (game.tiles[d.idx].owner === viewer && game.players[viewer].human) R.addAnim({ type: 'text', idx: d.idx, text: '+pop', color: '#9f9', dur: 900 });
+    if (game.tiles[d.idx].owner === viewer && game.players[viewer].human && !game.jobsOn()) R.addAnim({ type: 'text', idx: d.idx, text: '+pop', color: '#9f9', dur: 900 });
   }
   R.dirty = true;
 }
@@ -6475,13 +6769,63 @@ function traitName(t) {
   return ({ mounted: 'Mounted', skirmish: 'Skirmisher (moves after attacking)', forestwalk: 'Forest-walker (+40% atk from forest)', marshwalk: 'Marsh-walker', desertwalk: 'Dune-runner', mountainwalk: 'Mountaineer', hillwalk: 'Hill-walker', stealth: 'Hidden in marsh (+40% ambush)', naval: 'Naval', antimount: 'Anti-cavalry (x2 def vs mounted)' })[t] || t;
 }
 
+// Citizens and jobs (jobs economy): food and growth, the governor's focus, who works where.
+function citizensBlock(c, canAct) {
+  const j = game.jobs(c);
+  const made = game.cityFood(c), use = game.foodUse(c), s = made - use;
+  const need = game.growthNeed(c), have = Math.floor(c.food || 0);
+  const ex = s > 0 && game.isConnected(c) ? (c.focus === 'growth' ? 0 : Math.floor(s / (c.focus === 'goods' ? 2 : 3))) : 0;
+  const grow = s - ex;
+  let h = `<h4>Citizens</h4>`;
+  let foodTxt = `makes ${made}, eats ${use}: `;
+  if (s > 0) foodTxt += `<b style="color:#7ddc6a">+${s}</b>${ex ? ` (${ex} to the stockpile)` : ''}`;
+  else if (s < 0) foodTxt += `<b style="color:#ff9a60">${s}</b> drawn from the stockpile`;
+  else foodTxt += `<span class="dim">no surplus</span>`;
+  h += `<div class="row"><span>Food</span><span>${foodTxt}</span></div>`;
+  const turns = grow > 0 ? Math.ceil((need - have) / grow) : null;
+  const pct = Math.min(100, Math.round(have / need * 100));
+  h += `<div class="row"><span>Growth</span><span>${have}/${need} food${turns ? ` · level ${c.level + 1} in ${turns} turn${turns > 1 ? 's' : ''}` : c.hunger > 0.3 ? ' · <b style="color:#ff7050">starving: not growing</b>' : ' · <span class="dim">not growing</span>'}</span></div>`;
+  h += `<div style="height:5px;background:#2a3646;border-radius:3px;margin:2px 0 6px"><div style="height:5px;width:${pct}%;background:#7ddc6a;border-radius:3px"></div></div>`;
+  if (c.hunger > 0) h += `<div class="desc" style="color:#ff8a70">${Math.round(c.hunger * 100)}% unfed. After ${3 - Math.min(2, c.starving || 0)} more hungry turn${(c.starving || 0) >= 2 ? '' : 's'} the city loses a citizen.</div>`;
+  // who works where
+  const byImp = {};
+  for (const t of j.tiles) {
+    const tl = game.tiles[t], g = game.tileYield(t);
+    const key = tl.imp;
+    const e = byImp[key] ||= { n: 0, pinned: 0, out: {} };
+    e.n++; if (game.pinnedTile(c, t)) e.pinned++;
+    const amt = g === 'food' ? game.tileFood(c, t) : 1;
+    e.out[g] = (e.out[g] || 0) + amt;
+  }
+  const rows = Object.entries(byImp).map(([k, e]) => `${e.n}× ${IMPROVEMENTS[k].name}${e.pinned ? ` <span title="pinned">📌${e.pinned > 1 ? e.pinned : ''}</span>` : ''} <span class="dim">(${Object.entries(e.out).map(([g, n]) => `+${n} ${STRATEGIC[g].name.toLowerCase()}`).join(', ')})</span>`);
+  for (const b of game.slotsIn(c)) {
+    const S = SLOTS[b], n = j.staff[b] || 0, pin = c.pins?.staff?.[b] || 0;
+    const what = S.makes ? `makes ${n} ${STRATEGIC[S.makes].name.toLowerCase()}` : S.gold ? `+${S.gold * n} gold` : `+${S.knowledge * n} knowledge`;
+    rows.push(`${S.job}s at the ${BUILDINGS[b].name}: <b>${n}</b>/${S.n} <span class="dim">(${what})</span>${pin ? ` <span title="pinned">📌${pin}</span>` : ''}${canAct ? ` <button data-act="staff" data-k="${b}" data-d="-1" title="Pin one fewer (the governor may still staff it)">−</button><button data-act="staff" data-k="${b}" data-d="1" title="Keep at least one more citizen here">+</button>` : ''}`);
+  }
+  const lab = game.laborers(c);
+  rows.push(`Laborers: <b>${lab}</b> <span class="dim">(+${lab} labor; everyone else adds a third)</span>`);
+  h += `<div class="desc">${rows.join('<br>')}</div>`;
+  const idle = game.workable(c).filter(t => !j.tiles.includes(t));
+  if (idle.length) {
+    const cnt = {};
+    for (const t of idle) cnt[game.tiles[t].imp] = (cnt[game.tiles[t].imp] || 0) + 1;
+    h += `<div class="desc dim">Not worked: ${Object.entries(cnt).map(([k, n]) => `${n}× ${IMPROVEMENTS[k].name}`).join(', ')}. Click one on the map to pin a citizen to it.</div>`;
+  }
+  if (canAct) {
+    h += `<div class="opts">${Object.entries(FOCUS).map(([k, F]) => `<button data-act="focus" data-k="${k}" ${(c.focus || 'balanced') === k ? 'class="primary"' : ''}>${F.name}</button>`).join('')}</div>`;
+    h += `<div class="desc dim">The governor reassigns citizens every turn: no starvation first, then growth, then what the realm is short of, then labor. Focus tilts it; pins override it.${c.pins && (c.pins.tiles.length || Object.keys(c.pins.staff).length) ? ` <button data-act="clearpins">Clear pins</button>` : ''}</div>`;
+  } else h += `<div class="desc dim">Focus: ${(FOCUS[c.focus] || FOCUS.balanced).name}</div>`;
+  return h;
+}
+
 function cityPanel(c) {
   const pl = game.players[c.owner];
   const spec = SPECIALTY[c.specialty];
   const mine = c.owner === R.viewer;
   const aff = game.affinity(c);
   let h = `<h3 style="color:${pl.color}">${esc(c.name)}${c.capital ? ' ★' : ''}</h3>`;
-  h += `<div class="dim">${esc(pl.name)} · Level ${c.level} · pop ${c.pop}/${c.level + 1}</div>`;
+  h += game.jobsOn() ? `<div class="dim">${esc(pl.name)} · Level ${c.level} (${c.level} citizen${c.level > 1 ? 's' : ''})</div>` : `<div class="dim">${esc(pl.name)} · Level ${c.level} · pop ${c.pop}/${c.level + 1}</div>`;
   h += `<div class="desc"><span class="aff" style="background:${spec.color}">${spec.name}</span> <b>${spec.title}</b> — ${spec.desc}</div>`;
   if (mine || watchMode) {
     h += `<div class="row"><span>Culture</span>${affBadge(aff)}</div>`;
@@ -6497,7 +6841,8 @@ function cityPanel(c) {
     h += `<div class="desc">${affNote}</div>`;
     h += `<div class="row"><span>Labor</span><span><b>⚒ ${Math.floor(c.labor || 0)}</b>/${game.laborCap(c)} <span class="dim">+${game.laborRate(c)}/turn${c.hunger > 0.3 ? ' (halved by hunger)' : ''}</span></span></div>`;
     h += `<div class="row"><span>Income</span><b>+${game.cityIncome(c)} gold</b></div>`;
-    const fd = game.foodDemand(c);
+    const fd = game.jobsOn() ? 0 : game.foodDemand(c);
+    if (game.jobsOn()) h += citizensBlock(c, mine && myTurn());
     if (fd) h += `<div class="row"><span>Food</span><span>eats ${fd}/turn${c.hunger > 0 ? ` · <b style="color:${c.hunger > 0.3 ? '#ff7050' : '#e0c050'}">${Math.round(c.hunger * 100)}% unfed${c.hunger > 0.3 ? ', not growing' : ''}</b>` : ' · fed'}</span></div>`;
     if (c.level >= 4) h += `<div class="row"><span>Luxuries</span><span>${c.lux?.length ? c.lux.map(k => STRATEGIC[k].name).join(', ') : '<span class="dim">none</span>'}</span></div>`;
     const cp = game.cityProduction(c);
@@ -6623,6 +6968,14 @@ function tileSummary(i) {
   return h;
 }
 
+function improveLine(i, k) {
+  const g = impYield(k, game.tiles[i].res);
+  if (!game.jobsOn()) return `+${game.improvePop(i, k)} pop${g ? `, +1 ${STRATEGIC[g].name.toLowerCase()}/turn` : ''}`;
+  if (IMPROVEMENTS[k].consume) return `one-off harvest: +${game.improvePop(i, k)} pop worth of food`;
+  if (g === 'food') return `+${1 + game.improvePop(i, k)} food when a citizen works it`;
+  return g ? `+1 ${STRATEGIC[g].name.toLowerCase()}/turn when a citizen works it` : '';
+}
+
 function tilePanel(i) {
   const pid = R.viewer;
   const tl = game.tiles[i];
@@ -6637,10 +6990,19 @@ function tilePanel(i) {
     if (chk.ok || tl.owner === pid) h += `<h4>Road</h4><button data-act="road" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">Build road ${workLabel(game.roadCost(i, pid), chk)}<small>${chk.ok ? `paid by ${esc(chk.city.name)}; road-to-road moves cost ½ for anyone, and trade routes along roads are cheaper` : esc(chk.why)}</small></button>`;
   } else if (game.tiles[i].road) h += `<div class="desc">A road runs here.</div>`;
   if (tl.damaged) {
-    h += `<div class="desc" style="color:#ff8a70">This ${IMPROVEMENTS[tl.imp].name} is damaged and yields nothing. Another round of pillage will destroy it, and the city will lose the pop it gave.</div>`;
+    h += `<div class="desc" style="color:#ff8a70">This ${IMPROVEMENTS[tl.imp].name} is damaged and yields nothing. Another round of pillage will destroy it${game.jobsOn() ? '' : ', and the city will lose the pop it gave'}.</div>`;
     if (tl.owner === pid && myTurn()) {
       const chk = game.canRepair(pid, i);
       h += `<button data-act="repair" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">Repair ${workLabel(game.repairCost(i), chk)}</button>`;
+    }
+  }
+  if (game.jobsOn() && tl.owner === pid && tl.ownerCity != null) {
+    const c = game.cityById(tl.ownerCity);
+    if (c && game.workable(c).includes(i)) {
+      const worked = game.jobs(c).tiles.includes(i), pinned = game.pinnedTile(c, i);
+      const g = game.tileYield(i), amt = g === 'food' ? game.tileFood(c, i) : 1;
+      h += `<div class="desc">${worked ? `Worked by a citizen of ${esc(c.name)}` : `Not worked: ${esc(c.name)} has no citizen here`}, yields +${amt} ${STRATEGIC[g].name.toLowerCase()} when worked.${pinned ? ' 📌 Pinned.' : ''}</div>`;
+      if (myTurn()) h += `<button data-act="pintile">${pinned ? 'Unpin (let the governor decide)' : 'Pin a citizen here'}</button>`;
     }
   }
   if (tl.owner === pid && myTurn()) {
@@ -6650,7 +7012,7 @@ function tilePanel(i) {
       for (const k of opts) {
         const I = IMPROVEMENTS[k];
         const chk = game.canImprove(pid, i, k);
-        h += `<button data-act="improve" data-k="${k}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${I.name} ${workLabel(I.cost, chk)}<small>+${game.improvePop(i, k)} pop${impYield(k, game.tiles[i].res) ? `, +1 ${STRATEGIC[impYield(k, game.tiles[i].res)].name.toLowerCase()}/turn` : ''}${I.tech && !game.has(pid, I.tech) ? ' · needs ' + TECHS[I.tech].name : ''}</small></button>`;
+        h += `<button data-act="improve" data-k="${k}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${I.name} ${workLabel(I.cost, chk)}<small>${improveLine(i, k)}${I.tech && !game.has(pid, I.tech) ? ' · needs ' + TECHS[I.tech].name : ''}</small></button>`;
       }
       h += `</div>`;
     }
@@ -6672,6 +7034,10 @@ function panelAction(d) {
   if (d.act === 'drill') { const r = game.drill(game.cityById(sel.id)); if (!r.ok) toast(r.why); refreshAll(); return; }
   if (d.act === 'games') { const r = game.placate(game.cityById(sel.id), 'labor'); toast(r.ok ? (r.backfired ? 'The games turned into a riot!' : 'Public games held: unrest quelled') : r.why); refreshAll(); return; }
   if (d.act === 'upgrade') { const u = selUnit(); const r = game.upgrade(u, d.k); if (!r.ok) toast(r.why); else select({ kind: 'unit', id: u.id, idx: u.idx }); refreshAll(); return; }
+  if (d.act === 'focus') { game.setFocus(game.cityById(sel.id), d.k); refreshAll(); return; }
+  if (d.act === 'staff') { const r = game.pinStaff(game.cityById(sel.id), d.k, +d.d); if (!r.ok) toast(r.why); refreshAll(); return; }
+  if (d.act === 'clearpins') { game.clearPins(game.cityById(sel.id)); refreshAll(); return; }
+  if (d.act === 'pintile') { const tl = game.tiles[sel.idx]; const r = game.togglePinTile(game.cityById(tl.ownerCity), sel.idx); if (!r.ok) toast(r.why); refreshAll(); return; }
   if (d.act === 'cancelgoto') { const u = selUnit(); if (u) u.goto = null; select(sel); return; }
   if (d.act === 'train') {
     const c = game.cityById(sel.id);
@@ -7326,7 +7692,8 @@ function showHelp() {
   <p><b>Traditions:</b> own three Homeland/Kin cities of one land type and all your cities may train that land's unique unit.</p>
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
-  <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
+  <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works an improved tile, staffs a workshop, Shrine or Market, or labors. An improvement yields only while someone works it. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
   <li>Your unit cap is the sum of (city level + 1). Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.</li></ul>
   <h3>Labor</h3>
