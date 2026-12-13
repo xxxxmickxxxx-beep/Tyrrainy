@@ -139,12 +139,14 @@ export const vassalMethods = {
     if (shared || r.protect) terms.push([r.protect ? 'Protection' : 'Shared enemies', -1.5]);
     return terms;
   },
+  // Net change in liberty desire per turn (the sum of libertyTerms; fractional).
+  libertyRate(v) { return this.libertyTerms(v).reduce((a, [, x]) => a + x, 0); },
   vassalTick() {
     for (const r of Object.values(this.relations || {})) {
       if (r.state !== 'vassal') continue;
       if (!this.players[r.overlord]?.alive) { r.state = 'peace'; this._relVer = (this._relVer || 0) + 1; continue; }
       if (!this.players[r.vassal]?.alive) continue;
-      r.liberty = Math.max(0, Math.min(100, (r.liberty || 0) + this.libertyTerms(r.vassal).reduce((a, [, x]) => a + x, 0)));
+      r.liberty = Math.max(0, Math.min(100, (r.liberty || 0) + this.libertyRate(r.vassal)));
       // goods tribute along a real route: free, but raidable (Standard tribute and above)
       if (TRIBUTE_TIERS[this.terms(r.vassal).tribute].share < 0.25) { r.lastTribute = { goods: {} }; continue; }
       const p = this.routePath?.(r.vassal, r.overlord);

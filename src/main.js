@@ -957,12 +957,27 @@ function relBadge(st, r, me) {
   const C = { war: ['War', '#e04030'], truce: ['Truce', '#e0a050'], peace: ['Peace', '#7ddc6a'], alliance: ['Alliance', '#5fa8e8'] }[st];
   return `<span class="aff" style="background:${C[1]}">${C[0]}${st === 'truce' ? ' ' + (r.until - game.turn) : ''}</span>`;
 }
+// Liberty desire's net change per turn as a signed whole number (+3, −2, ±0), coloured for the
+// overlord (rising is bad), with the exact terms in the tooltip. The tick itself stays fractional,
+// so the tooltip also says when it reaches 100 at the current rate.
+function libertyRateHTML(v) {
+  const r = game.vassalRel(v);
+  if (!r) return '';
+  const x = game.libertyRate(v);
+  const n = Math.sign(x) * Math.round(Math.abs(x));
+  const txt = n > 0 ? `+${n}` : n < 0 ? `−${-n}` : '±0';
+  const col = n > 0 ? '#ff8060' : n < 0 ? '#7ddc6a' : '#c8c0a8';
+  const terms = game.libertyTerms(v).map(([k, y]) => `${k} ${y >= 0 ? '+' : '−'}${Math.abs(Math.round(y * 10) / 10)}`).join('\n');
+  const eta = x > 0 && r.liberty < 100 ? `\nReaches 100 in ${Math.ceil((100 - r.liberty) / x)} turns at this rate` : '';
+  const tip = `Per turn, exactly ${x >= 0 ? '+' : '−'}${Math.abs(Math.round(x * 10) / 10)}:\n${terms}${eta}`;
+  return `<b style="color:${col}" title="${esc(tip)}">${txt}/turn</b>`;
+}
 function libertyHTML(v) {
   const r = game.vassalRel(v);
   if (!r) return '';
   const terms = game.libertyTerms(v).map(([n, x]) => `${esc(n)} ${x >= 0 ? '+' : '−'}${Math.abs(Math.round(x * 10) / 10)}`).join(', ');
   const col = r.liberty >= 75 ? '#ff7050' : r.liberty >= 40 ? '#e0c050' : '#7ddc6a';
-  let h = `<br><span class="dim">liberty desire</span> <b style="color:${col}">${Math.round(r.liberty)}/100</b> <span class="dim">(${terms} per turn)</span>`;
+  let h = `<br><span class="dim">liberty desire</span> <b style="color:${col}">${Math.round(r.liberty)}/100</b> ${libertyRateHTML(v)} <span class="dim">(${terms})</span>`;
   const goods = Object.entries(r.lastTribute?.goods || {}).map(([k, n]) => `${n} ${STRATEGIC[k].name.toLowerCase()}`).join(', ');
   h += `<br><span class="dim">tribute: ${r.lastGold || 0} gold${goods ? ', ' + goods : ''}${r.lastTribute?.raided != null ? ' (raided!)' : r.lastTribute?.blocked ? ' (goods route blocked)' : ''}</span>`;
   return h;
@@ -1087,7 +1102,7 @@ function subjectsHTML(pid, mine) {
         return `<button data-terms="${v}|${field}|${field === 'free' ? (val ? 1 : 0) : val}" ${cur || !mine ? 'disabled' : ''} style="padding:2px 6px;font-size:12px;${cur ? 'border-color:#f0c060;background:#3a3420' : ''}">${label}${cur ? ' ✓' : badge(pre)}</button>`;
       };
       const ratio = game.power(v) / Math.max(1, game.power(pid));
-      h += `<tr><td>${chip(game.players[v])} ${esc(game.players[v].name)}${r.pact ? ' <b style="color:#ff6050">conspiring</b>' : ''}<br><span class="dim">liberty ${Math.round(r.liberty)}/100, power ${Math.round(ratio * 100)}% of yours${r.lastSubsidy ? `, receives ${r.lastSubsidy} gold` : ''}</span></td>`;
+      h += `<tr><td>${chip(game.players[v])} ${esc(game.players[v].name)}${r.pact ? ' <b style="color:#ff6050">conspiring</b>' : ''}<br><span class="dim">liberty ${Math.round(r.liberty)}/100</span> ${libertyRateHTML(v)}<span class="dim">, power ${Math.round(ratio * 100)}% of yours${r.lastSubsidy ? `, receives ${r.lastSubsidy} gold` : ''}</span></td>`;
       h += `<td>${[0, 1, 2, 3].map(k => btn('tribute', k, TRIB[k])).join(' ')}</td><td>${[0, 1, 2, 3].map(k => btn('subsidy', k, k ? '◉' + [0, 3, 6, 10][k] : 'None')).join(' ')}</td><td>${btn('free', false, 'Bound')} ${btn('free', true, 'Free hand')}</td></tr>`;
     }
     h += `</table>`;
@@ -1102,7 +1117,7 @@ function subjectsHTML(pid, mine) {
   const lord = game.overlordOf(pid);
   if (lord != null) {
     const T = game.terms(pid), r = game.vassalRel(pid);
-    h += `<h3>Your overlord's terms</h3><p>${chip(game.players[lord])} ${esc(game.players[lord].name)}: ${termsText(T)}. Liberty desire ${Math.round(r.liberty)}/100.</p>`;
+    h += `<h3>Your overlord's terms</h3><p>${chip(game.players[lord])} ${esc(game.players[lord].name)}: ${termsText(T)}. Liberty desire ${Math.round(r.liberty)}/100, ${libertyRateHTML(pid)}.</p>`;
     const can = game.canJoinPact(pid);
     const others = game.pactOf(lord).filter(m => m !== pid);
     const ps = game.pactStrength(lord);
