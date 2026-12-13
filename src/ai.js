@@ -758,7 +758,8 @@ function spend(g, pid, prof) {
     const restless = cities.filter(c => g.unrest(c).net > 0).length;
     const wantCities = Math.min(14, Math.round((3 + g.turn / 5) * prof.expansion)) - restless * 2;
     if (settlers < 2 && cities.length + settlers < wantCities && capLeft > 0 && mil >= Math.min(2, cities.length)) {
-      const c = cities.filter(c => !g.unitAt(c.idx)).sort((a, b) => b.level - a.level)[0];
+      // under jobs a settler costs a citizen: only cities of 3 or more give one up
+      const c = cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= 3)).sort((a, b) => b.level - a.level)[0];
       if (c) {
         if (g.train(c, 'settler').ok) continue;
         // not enough labor yet: this city saves for the settler instead of spending on other things
@@ -773,7 +774,7 @@ function spend(g, pid, prof) {
     if (colonists === 0 && settlers <= 1 && pl.colonial > 0.35 && g.tribeRoom() >= 3 && cities.length >= Math.min(6, wantCities - 1) && capLeft > 0 && pl.gold > 20
       && g.turn - (pl.lastColony ?? -99) >= 8 / pl.colonial && g.vassalsOf(pid).length < 1 + Math.floor(cities.length / 4)) {
       const site = colonySite(g, pid);
-      const c = site != null && cities.filter(c => !g.unitAt(c.idx)).sort((a, b) => g.dist(a.idx, site) - g.dist(b.idx, site))[0];
+      const c = site != null && cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= 3)).sort((a, b) => g.dist(a.idx, site) - g.dist(b.idx, site))[0];
       if (c) {
         const r = g.train(c, 'settler');
         if (r.ok) { r.unit.colony = true; r.unit.goal = site; pl.lastColony = g.turn; continue; }

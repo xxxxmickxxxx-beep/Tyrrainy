@@ -719,7 +719,7 @@ function cityPanel(c) {
       const U = UNITS[k];
       const chk = game.canTrain(c, k);
       const cost = game.unitCost(c, k);
-      h += `<button data-act="train" data-k="${k}" class="${U.unique ? 'unique' : ''}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${U.name} ${workLabel(cost, chk)}<small>${U.atk}/${U.def} hp${U.hp} mv${U.mv}${U.rng > 1 ? ' r' + U.rng : ''}${U.needs ? ` <span class="needs">· ${game.goodsText(U.needs)}</span>` : ''}</small></button>`;
+      h += `<button data-act="train" data-k="${k}" class="${U.unique ? 'unique' : ''}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${U.name} ${workLabel(cost, chk)}<small>${U.atk}/${U.def} hp${U.hp} mv${U.mv}${U.rng > 1 ? ' r' + U.rng : ''}${U.needs ? ` <span class="needs">· ${game.goodsText(U.needs)}</span>` : ''}${k === 'settler' && game.jobsOn() ? ' <span class="needs">· 1 citizen</span>' : ''}</small></button>`;
     }
     h += `</div>`;
     const lockedUnique = SPECIALTY[c.specialty].unit;

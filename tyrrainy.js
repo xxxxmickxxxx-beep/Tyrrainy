@@ -3032,6 +3032,8 @@ class Game {
     if (this.rioting(city)) return { ok: false, why: 'City is rioting' };
     const cost = this.unitCost(city, type);
     if (this.unitCount(city.owner) >= this.unitCap(city.owner)) return { ok: false, why: 'Unit cap reached (grow cities)' };
+    // under the jobs economy a settler is one of the city's citizens leaving to found the new city
+    if (type === 'settler' && this.jobsOn?.() && city.level < 2) return { ok: false, why: 'A settler takes a citizen: the city needs at least 2' };
     const work = this.workCheck(city, cost);
     if (!work.ok) return work;
     const U = UNITS[type];
@@ -3050,6 +3052,11 @@ class Game {
     this.pay(city.owner, UNITS[type].needs);
     this.payWork(city, chk.work);
     city.trainedTurn = this.turn;
+    if (type === 'settler' && this.jobsOn?.()) {
+      city.level--;
+      city.food = Math.min(city.food || 0, this.growthNeed(city) - 1);
+      this.assignJobs(city);
+    }
     const u = this.spawnUnit(city.owner, type, chk.spot);
     u.mvLeft = 0; u.attacked = true; u.acted = true;
     if (city.specialty === 'steppe' && UNITS[type].traits?.includes('mounted')) { u.vet = true; u.hp = this.maxHp(u); }
@@ -5368,7 +5375,8 @@ function spend(g, pid, prof) {
     const restless = cities.filter(c => g.unrest(c).net > 0).length;
     const wantCities = Math.min(14, Math.round((3 + g.turn / 5) * prof.expansion)) - restless * 2;
     if (settlers < 2 && cities.length + settlers < wantCities && capLeft > 0 && mil >= Math.min(2, cities.length)) {
-      const c = cities.filter(c => !g.unitAt(c.idx)).sort((a, b) => b.level - a.level)[0];
+      // under jobs a settler costs a citizen: only cities of 3 or more give one up
+      const c = cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= 3)).sort((a, b) => b.level - a.level)[0];
       if (c) {
         if (g.train(c, 'settler').ok) continue;
         // not enough labor yet: this city saves for the settler instead of spending on other things
@@ -5383,7 +5391,7 @@ function spend(g, pid, prof) {
     if (colonists === 0 && settlers <= 1 && pl.colonial > 0.35 && g.tribeRoom() >= 3 && cities.length >= Math.min(6, wantCities - 1) && capLeft > 0 && pl.gold > 20
       && g.turn - (pl.lastColony ?? -99) >= 8 / pl.colonial && g.vassalsOf(pid).length < 1 + Math.floor(cities.length / 4)) {
       const site = colonySite(g, pid);
-      const c = site != null && cities.filter(c => !g.unitAt(c.idx)).sort((a, b) => g.dist(a.idx, site) - g.dist(b.idx, site))[0];
+      const c = site != null && cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= 3)).sort((a, b) => g.dist(a.idx, site) - g.dist(b.idx, site))[0];
       if (c) {
         const r = g.train(c, 'settler');
         if (r.ok) { r.unit.colony = true; r.unit.goal = site; pl.lastColony = g.turn; continue; }
@@ -7055,7 +7063,7 @@ function cityPanel(c) {
       const U = UNITS[k];
       const chk = game.canTrain(c, k);
       const cost = game.unitCost(c, k);
-      h += `<button data-act="train" data-k="${k}" class="${U.unique ? 'unique' : ''}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${U.name} ${workLabel(cost, chk)}<small>${U.atk}/${U.def} hp${U.hp} mv${U.mv}${U.rng > 1 ? ' r' + U.rng : ''}${U.needs ? ` <span class="needs">· ${game.goodsText(U.needs)}</span>` : ''}</small></button>`;
+      h += `<button data-act="train" data-k="${k}" class="${U.unique ? 'unique' : ''}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${U.name} ${workLabel(cost, chk)}<small>${U.atk}/${U.def} hp${U.hp} mv${U.mv}${U.rng > 1 ? ' r' + U.rng : ''}${U.needs ? ` <span class="needs">· ${game.goodsText(U.needs)}</span>` : ''}${k === 'settler' && game.jobsOn() ? ' <span class="needs">· 1 citizen</span>' : ''}</small></button>`;
     }
     h += `</div>`;
     const lockedUnique = SPECIALTY[c.specialty].unit;

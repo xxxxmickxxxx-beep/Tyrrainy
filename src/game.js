@@ -349,6 +349,8 @@ export class Game {
     if (this.rioting(city)) return { ok: false, why: 'City is rioting' };
     const cost = this.unitCost(city, type);
     if (this.unitCount(city.owner) >= this.unitCap(city.owner)) return { ok: false, why: 'Unit cap reached (grow cities)' };
+    // under the jobs economy a settler is one of the city's citizens leaving to found the new city
+    if (type === 'settler' && this.jobsOn?.() && city.level < 2) return { ok: false, why: 'A settler takes a citizen: the city needs at least 2' };
     const work = this.workCheck(city, cost);
     if (!work.ok) return work;
     const U = UNITS[type];
@@ -367,6 +369,11 @@ export class Game {
     this.pay(city.owner, UNITS[type].needs);
     this.payWork(city, chk.work);
     city.trainedTurn = this.turn;
+    if (type === 'settler' && this.jobsOn?.()) {
+      city.level--;
+      city.food = Math.min(city.food || 0, this.growthNeed(city) - 1);
+      this.assignJobs(city);
+    }
     const u = this.spawnUnit(city.owner, type, chk.spot);
     u.mvLeft = 0; u.attacked = true; u.acted = true;
     if (city.specialty === 'steppe' && UNITS[type].traits?.includes('mounted')) { u.vet = true; u.hp = this.maxHp(u); }
