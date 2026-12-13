@@ -1,6 +1,6 @@
 // Strategic goods: production at deposits, a capped national stockpile, connectivity to the
 // capital, and hard requirements for advanced units and buildings. Mixed into Game.prototype.
-import { TERRAIN, STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, UNITS, RECIPES, INPUT_GOODS, LUXURIES, GROUPS, GOOD_TECH, goodName, impYield, BASKET, basketWant } from './data.js';
+import { TERRAIN, STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, UNITS, RECIPES, INPUT_GOODS, LUXURIES, GROUPS, GOOD_TECH, goodName, impYield, BASKET, basketWant, TILE_INPUTS } from './data.js';
 
 export const CITY_GOOD_CAP = 2; // per good per city, before its specialty building doubles it
 export const SUPPLY_PER = 4; // each 4 units needing a good consume 1 of it per turn
@@ -27,6 +27,7 @@ export const economyMethods = {
   unsupplied(u) {
     const un = this.players[u.owner].unsupplied;
     if (!un) return false;
+    if (un.food && !UNITS[u.type].traits?.includes('settler')) return true; // jobs economy: the army went hungry
     for (const k of Object.keys(UNITS[u.type].needs || {})) if (un[k]) return true;
     return false;
   },
@@ -130,7 +131,10 @@ export const economyMethods = {
       st[k] = v;
       if (pl.unsupplied[k] && !was[k]) this.addLog(`${pl.name} has run out of ${STRATEGIC[k].name.toLowerCase()}: units that need it are unsupplied.`, pid);
     }
+    // jobs economy: tile buildings draw their inputs (after workshops, before cities eat)
+    if (this.jobsOn?.()) for (const [k, n] of Object.entries(this.supplyTiles(pid))) prod[k] = (prod[k] || 0) + n;
     const eaten = this.jobsOn?.() ? this.feedAndGrow(pid) : this.feedCities(pid);
+    if (this.jobsOn?.()) this.feedArmy(pid, was);
     const lux = this.jobsOn?.() ? this.supplyBaskets(pid) : this.supplyLuxuries(pid);
     let lost = 0;
     for (const k of GOOD_KEYS) { if (st[k] > cap) lost += st[k] - cap; st[k] = Math.min(cap, st[k]); }
@@ -142,6 +146,88 @@ export const economyMethods = {
     pl.lastLux = lux;
   },
 
+  // ---- jobs economy: tile buildings with an input (TILE_INPUTS) take it from the stockpile,
+  // Large Farms first, then mines: the wanted good if there is one, else a substitute (half the
+  // boost). Cut-off cities get nothing. Returns the extra goods mined.
+  supplyTiles(pid) {
+    const st = this.stock(pid), pl = this.players[pid];
+    const conn = this.connectedCities(pid);
+    const list = [], used = {}, extra = {};
+    for (const c of this.cities) {
+      if (c.owner !== pid) continue;
+      for (const t of this.jobs(c).tiles) {
+        const tl = this.tiles[t], TI = TILE_INPUTS[tl.imp];
+        if (!TI) continue;
+        tl.fed = null; tl.fedTurn = this.turn;
+        if (conn.has(c.id) && this.impWorks(t)) list.push([c, t, TI]);
+      }
+    }
+    list.sort((a, b) => (b[2].food ? 1 : 0) - (a[2].food ? 1 : 0));
+    for (const [c, t, TI] of list) {
+      const tl = this.tiles[t];
+      const k = st[TI.want] >= 1 ? TI.want : TI.subs.find(x => st[x] >= 1);
+      if (!k) continue;
+      st[k]--; used[k] = (used[k] || 0) + 1;
+      this.markUsed(c, k);
+      tl.fed = k === TI.want ? 'full' : 'sub';
+      const g = this.tileYield(t);
+      if (TI.good && g) { // (a mine with no ore gets its boost as labor, in tileOut)
+        tl.boostCarry = (tl.boostCarry || 0) + TI.good * (tl.fed === 'full' ? 1 : 0.5);
+        const whole = Math.floor(tl.boostCarry + 1e-9);
+        if (whole) { st[g] += whole; extra[g] = (extra[g] || 0) + whole; tl.boostCarry -= whole; }
+      }
+    }
+    pl.lastTileUse = used;
+    return extra;
+  },
+  // what tile buildings in connected cities would use of a good each turn (for demand)
+  tileInputDemand(pid, k) {
+    let d = 0;
+    const conn = this.connectedCities(pid);
+    for (const c of this.cities) {
+      if (c.owner !== pid || !conn.has(c.id) || !c.jobs) continue;
+      for (const t of c.jobs.tiles) if (TILE_INPUTS[this.tiles[t].imp]?.want === k) d++;
+    }
+    return d;
+  },
+  // a city used a good this turn (for knowledge from variety)
+  markUsed(c, k) { (c.usedAt ||= {})[k] = this.turn; },
+  // ---- jobs economy: armies eat food from the stockpile, 1 for every 2 units (settlers don't
+  // count). Short of it, units fight weaker and don't heal; after 3 hungry turns one deserts each turn.
+  armyFood(pid) {
+    if (!this.jobsOn?.()) return 0;
+    let n = 0;
+    for (const u of this.units) if (u.owner === pid && !UNITS[u.type].traits?.includes('settler')) n++;
+    // each city feeds one soldier from its own fields: only the rest draw on the stockpile
+    const free = this.cities.filter(c => c.owner === pid).length;
+    return Math.ceil(Math.max(0, n - free) / 2);
+  },
+  // How many more units the realm's food can carry: twice the spare food a turn (stockpile
+  // exports less what hungry cities draw and what the army eats), plus a little for a full store.
+  armyRoom(pid) {
+    const pl = this.players[pid], st = this.stock(pid);
+    const net = (pl.lastFoodExport || 0) - (pl.lastEaten || 0) - this.armyFood(pid);
+    return Math.floor(2 * net + st.food / 10);
+  },
+  feedArmy(pid, was = {}) {
+    const st = this.stock(pid), pl = this.players[pid];
+    const need = this.armyFood(pid);
+    const take = Math.min(st.food, need);
+    st.food -= take;
+    pl.lastArmyFood = take;
+    if (take >= need) { pl.armyHunger = 0; return; }
+    pl.unsupplied.food = true;
+    pl.armyHunger = (pl.armyHunger || 0) + 1;
+    if (!was.food) this.addLog(`${pl.name}'s army is going hungry: units fight weaker and don't heal.`, pid);
+    if (pl.armyHunger >= 3) {
+      const u = this.units.filter(u => u.owner === pid && !UNITS[u.type].traits?.includes('settler')).sort((a, b) => UNITS[a.type].cost - UNITS[b.type].cost || a.id - b.id)[0];
+      if (u) {
+        this.addLog(`A hungry ${UNITS[u.type].name} of ${pl.name} deserted.`, pid, u.idx);
+        pl.deserted = (pl.deserted || 0) + 1;
+        this.disband(u);
+      }
+    }
+  },
   // ---- sustenance: cities of level 3+ eat (level - 2) food a turn. Connected cities eat from
   // the stockpile; cut-off cities only what they grow themselves. Hungry cities stop growing
   // and grow restless.
@@ -219,6 +305,7 @@ export const economyMethods = {
         if (!w) continue;
         const g = conn.has(c.id) ? w * ratio[b.good] : 0;
         got[b.good] = g;
+        if (g > 0) this.markUsed(c, b.good);
         fill[b.tier][0] += g; fill[b.tier][1] += w;
       }
       c.lux = [];
@@ -235,7 +322,8 @@ export const economyMethods = {
     const sn = this.supplyNeed(pid);
     let d = sn[k] || 0;
     for (const [gk, members] of Object.entries(GROUPS)) if (members.includes(k) && this.preferredMember(pid, gk) === k) d += sn[gk] || 0;
-    if (k === 'food') for (const c of this.cities) if (c.owner === pid) d += this.foodDemand(c);
+    if (k === 'food') { for (const c of this.cities) if (c.owner === pid) d += this.foodDemand(c); d += this.armyFood(pid); }
+    if (this.jobsOn?.()) d += this.tileInputDemand(pid, k);
     if (this.jobsOn?.()) { if (BASKET.some(b => b.good === k)) { let w = 0; for (const c of this.cities) if (c.owner === pid) w += this.basketOf(c)[k] || 0; d += Math.ceil(w - 1e-9); } }
     else if (LUXURIES.includes(k)) d += this.cities.filter(c => c.owner === pid && c.level >= 4).length;
     d += this.inputDemand(pid, k);
@@ -263,6 +351,7 @@ export const economyMethods = {
       const out = this.jobsOn?.() ? n * (R.jobsOut || 1) : n;
       st[prod] += out;
       made[prod] = out;
+      if (this.jobsOn?.()) for (const c of this.cities) if (c.owner === pid && c.jobs?.staff?.[R.building]) for (const k of Object.keys(R.inputs)) this.markUsed(c, k);
     }
     this.players[pid].lastUsed = used;
     return made;

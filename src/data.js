@@ -148,6 +148,19 @@ export const IMPROVEMENTS = {
   fishery:  { name: 'Fishery',     terrain: ['shallows'], tech: 'fishing', cost: 3, pop: 1, resource: 'fish', requires: true },
   whaling:  { name: 'Whaling',     terrain: ['ocean'], tech: 'navigation', cost: 5, pop: 2, resource: 'whales', requires: true },
   reedbeds: { name: 'Reed Beds',   terrain: ['marsh'], tech: 'drainage', cost: 4, pop: 1 },
+  // jobs economy only: an upgrade built on a Farm
+  bigfarm:  { name: 'Large Farm',  terrain: ['plains', 'steppe'], tech: 'irrigation', cost: 5, pop: 1, upgradeOf: 'farm', jobsOnly: true },
+};
+// Jobs economy: what a citizen gathers from a tile with no improvement (a river adds 1 food).
+export const BARE_YIELD = {
+  plains: { food: 2 }, steppe: { food: 1, prod: 1 }, desert: { prod: 1 }, forest: { food: 1, prod: 1 },
+  marsh: { food: 1 }, hills: { prod: 2 }, mountain: { prod: 1 }, shallows: { food: 1 }, ocean: { food: 1 },
+};
+// Jobs economy: tile buildings that use a good each turn for a higher yield. With the wanted good
+// they get the full boost; with a substitute half of it; with neither they yield as if without it.
+export const TILE_INPUTS = {
+  bigfarm: { want: 'planks', subs: ['timber', 'stone'], food: 2 },
+  mine: { want: 'planks', subs: ['timber'], good: 1 },
 };
 
 export const RESOURCES = {
@@ -184,6 +197,7 @@ export const BUILDINGS = {
   peatworks:    { name: 'Peat Works', cost: 6, special: 'marsh', desc: '+1 gold per marsh tile in territory (max 3).' },
   // jobs economy only: workshops for the goods cities consume (see BASKET)
   toolmaker:    { name: 'Toolmaker', cost: 6, tech: 'mining', jobsOnly: true, needs: { timber: 1 }, desc: 'Each of its 2 workers turns 1 timber + 1 stone into 2 tools a turn.' },
+  lumbermill:   { name: 'Lumber Mill', cost: 7, tech: 'bronze', jobsOnly: true, needs: { timber: 1 }, desc: 'Each of its 2 workers saws 1 timber into 2 planks a turn. Mines and Large Farms use planks for a higher yield.' },
   artisans:     { name: 'Artisans', cost: 9, tech: 'bronze', jobsOnly: true, needs: { stone: 1 }, desc: 'Each of its 2 workers turns 1 cloth + 1 copper into 1 fine goods a turn.' },
   deepmine:     { name: 'Deep Mine', cost: 8, special: 'mountain', desc: '+3 gold per turn; doubles the city\'s copper, tin and iron ore.', gold: 3, needs: { timber: 1 } },
 };
@@ -209,6 +223,7 @@ export const STRATEGIC = {
   // jobs economy only: made in workshops, consumed by cities
   tools:  { name: 'Tools',  short: 'To', color: '#7a8a9a', kind: 'comfort', from: 'a Toolmaker working timber + stone' },
   finery: { name: 'Fine goods', short: 'Fg', color: '#e0a0d0', kind: 'luxury', from: 'Artisans working cloth + copper' },
+  planks: { name: 'Planks', short: 'Pk', color: '#b8864a', kind: 'build', from: 'a Lumber Mill sawing timber' },
 };
 export const LUXURIES = ['cloth', 'spice'];
 export const GOOD_KEYS = Object.keys(STRATEGIC);
@@ -220,6 +235,7 @@ export const RECIPES = {
   iron:   { inputs: { ironore: 1, timber: 1 }, building: 'bloomery', rate: 2 },
   tools:  { inputs: { timber: 1, stone: 1 }, building: 'toolmaker', rate: 2, jobs: true, jobsOut: 2 },
   finery: { inputs: { cloth: 1, copper: 1 }, building: 'artisans', rate: 2, jobs: true },
+  planks: { inputs: { timber: 1 }, building: 'lumbermill', rate: 2, jobs: true, jobsOut: 2 },
 };
 // Raw inputs: goods only worth keeping to feed a workshop. Goods used for themselves (cloth,
 // stone) are not, even where a jobs-economy workshop also takes them.
@@ -238,7 +254,7 @@ export function basketWant(level, b) { return level >= b.from ? level * b.per : 
 export const IMP_YIELD = {
   mine: { byRes: { copper: 'copper', tin: 'tin', iron: 'ironore' } }, bogpit: { good: 'ironore', res: 'iron' }, pasture: { byRes: { horses: 'horses', sheep: 'wool' } },
   lumber: { good: 'timber' }, quarry: { good: 'stone' }, plantation: { good: 'spice', res: 'spices' },
-  farm: { good: 'food' }, irrigate: { good: 'food' }, fishery: { good: 'food' }, whaling: { good: 'food' }, reedbeds: { good: 'food' },
+  farm: { good: 'food' }, bigfarm: { good: 'food' }, irrigate: { good: 'food' }, fishery: { good: 'food' }, whaling: { good: 'food' }, reedbeds: { good: 'food' },
 };
 export function impYield(imp, res) {
   const y = IMP_YIELD[imp];

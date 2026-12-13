@@ -669,13 +669,22 @@ export class Renderer {
         if (jobs && c === selCity) this.yieldBadge(x + S * 0.55, y - S * 0.55, `+${CENTER_FOOD}`, STRATEGIC.food.color, true, false, g.players[c.owner].color, fs);
         continue;
       }
-      const good = g.tileYield(i);
-      if (!tl.imp || !good) continue;
-      const amt = good === 'food' ? (jobs ? g.tileFood(c, i) : 1) : 1;
-      const label = good === 'food' ? String(amt) : STRATEGIC[good].short;
+      let label, color;
+      if (jobs) { // every tile yields something: food first, then labor (⚒), then a good
+        const o = g.tileOut(c, i), r = (n) => String(Math.round(n * 10) / 10);
+        const bits = [o.food ? r(o.food) : '', o.prod ? r(o.prod) + '⚒' : '', o.good && o.n ? STRATEGIC[o.good].short + (o.n !== 1 ? r(o.n) : '') : ''].filter(Boolean);
+        if (!bits.length) continue;
+        label = bits.join(' ');
+        color = o.good ? STRATEGIC[o.good].color : o.food ? STRATEGIC.food.color : '#d8b070';
+      } else {
+        const good = g.tileYield(i);
+        if (!tl.imp || !good) continue;
+        label = good === 'food' ? '1' : STRATEGIC[good].short;
+        color = STRATEGIC[good].color;
+      }
       const worked = workedBy(c).has(i);
       const pinned = jobs && g.pinnedTile(c, i);
-      this.yieldBadge(x, y + S * 0.48, label, STRATEGIC[good].color, worked, pinned, g.players[c.owner].color, fs);
+      this.yieldBadge(x, y + S * 0.48, label, color, worked, pinned, g.players[c.owner].color, fs);
     }
     ctx.textBaseline = 'alphabetic';
   }

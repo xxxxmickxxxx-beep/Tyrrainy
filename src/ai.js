@@ -470,6 +470,19 @@ function found(g, u) {
   if (colony && c && c.owner === pid && g.releaseCity(c).ok) g.addLog(`It is a colony: ${c.name} is chartered as a client realm.`, pid, idx);
 }
 
+// Moves one of our own soldiers off a city tile onto a free neighbouring tile it can reach this turn, so the
+// city can train; returns that city, or undefined when none can be cleared.
+function stepOutGarrison(g, pid, cities) {
+  for (const c of cities.sort((a, b) => b.level - a.level)) {
+    const u = g.unitAt(c.idx);
+    if (!u || u.owner !== pid || UNITS[u.type].traits?.includes('settler') || !(u.mvLeft > 0)) continue;
+    if (enemiesNear(g, pid, c.idx, 3) > 0) continue;
+    const reach = g.reachable(u);
+    const n = g.neighbors(c.idx).find(n => reach.has(n) && !g.unitAt(n) && !g.isWater(n));
+    if (n != null && g.moveUnit(u, n).ok !== false) return c;
+  }
+}
+
 function settlerAct(g, u, cache) {
   const pid = u.owner;
   const pl = g.players[pid];
@@ -491,14 +504,23 @@ function settlerAct(g, u, cache) {
   if (u.goal == null || u.age > (u.colony ? 30 : 12)) {
     if (g.canSettle(u).ok) { found(g, u); return; }
     const t = exploreTarget(g, u);
-    if (t !== null) {
-      const step = bestStep(g, u, field(g, t, u, cache), true);
-      if (step !== null) g.moveUnit(u, step);
-    }
+    const step = t !== null ? bestStep(g, u, field(g, t, u, cache), true) : null;
+    if (step !== null) { g.moveUnit(u, step); return; }
+    // jobs: a settler with nowhere to go is a citizen standing idle; it rejoins the city it stands in,
+    // and the realm stops training settlers for a while
+    const home = g.jobsOn() && !u.colony && g.cities.find(c => c.idx === u.idx && c.owner === pid);
+    if (home) { g.disband(u); home.level++; g.assignJobs?.(home); pl.noSiteTurn = g.turn; }
     return;
   }
   const dist = field(g, u.goal, u, cache);
-  if (dist[u.idx] === Infinity) { u.goal = null; return; }
+  if (dist[u.idx] === Infinity) {
+    u.goal = null;
+    // jobs: a settler whose every good site lies out of reach (another shore) rejoins its city after a few tries
+    u.stuck = (u.stuck || 0) + 1;
+    const home = g.jobsOn() && !u.colony && u.stuck >= 3 && g.cities.find(c => c.idx === u.idx && c.owner === pid);
+    if (home) { g.disband(u); home.level++; g.assignJobs?.(home); pl.noSiteTurn = g.turn; }
+    return;
+  }
   const step = bestStep(g, u, dist, true);
   if (step !== null) g.moveUnit(u, step);
   if (g.units.includes(u) && u.idx === u.goal) found(g, u);
@@ -510,10 +532,10 @@ function techValue(g, pid, t) {
   let v = (HOME_TECH_BIAS[pl.home]?.[t] || 0) + 1;
   // improvements this tech unlocks in our territory
   for (const [k, I] of Object.entries(IMPROVEMENTS)) {
-    if (I.tech !== t) continue;
+    if (I.tech !== t || (I.jobsOnly && !g.jobsOn())) continue;
     for (let i = 0; i < g.tiles.length; i++) {
       const tl = g.tiles[i];
-      if (tl.owner !== pid || tl.city >= 0 || tl.imp) continue;
+      if (tl.owner !== pid || tl.city >= 0 || (I.upgradeOf ? tl.imp !== I.upgradeOf : tl.imp)) continue;
       if (I.terrain.includes(tl.t) && (!I.consume || tl.res === I.resource)) v += 0.8;
     }
   }
@@ -672,7 +694,8 @@ function setFoci(g, pid, prof) {
 // are worth only the citizens free to staff them; doublers only the goods the city works now.
 function jobsBuildValue(g, c, b) {
   const pid = c.owner, B = BUILDINGS[b], S = SLOTS[b];
-  const spare = g.laborers(c);
+  // citizens free to staff it: idle hands, and (jobs economy) those gathering from bare tiles
+  const spare = g.laborers(c) + g.jobs(c).tiles.filter(t => !g.tiles[t].imp).length;
   let v = 0.15; // anything with an unmodelled effect still beats idle labor eventually
   if (S) {
     const n = Math.min(S.n, spare);
@@ -712,6 +735,9 @@ function spend(g, pid, prof) {
     const settlers = units.filter(u => u.type === 'settler').length;
     const net = g.grossIncome(pid) - g.upkeep(pid);
     const capLeft = Math.min(g.unitCap(pid) - units.length, net >= 3 || pl.gold > 40 ? 99 : 0);
+    // jobs economy: soldiers eat, so the army grows only as far as spare food carries it
+    // (one garrison per city is always allowed: each city feeds one soldier for free)
+    const milLeft = g.jobsOn() ? Math.min(capLeft, Math.max(g.armyRoom(pid), cities.length - mil)) : capLeft;
     let acted = false;
     let saving = null; // a city putting its labor aside for a settler
 
@@ -747,7 +773,7 @@ function spend(g, pid, prof) {
 
     // a) defend threatened cities
     for (const c of cities) {
-      if (enemiesNear(g, pid, c.idx, 3) > 0 && !g.unitAt(c.idx) && capLeft > 0) {
+      if (enemiesNear(g, pid, c.idx, 3) > 0 && !g.unitAt(c.idx) && capLeft > 0 && milLeft > -2) {
         const k = bestMilitary(g, c, pl.gold);
         if (k && g.train(c, k).ok) { acted = true; break; }
       }
@@ -757,9 +783,12 @@ function spend(g, pid, prof) {
     // b) expansion
     const restless = cities.filter(c => g.unrest(c).net > 0).length;
     const wantCities = Math.min(14, Math.round((3 + g.turn / 5) * prof.expansion)) - restless * 2;
-    if (settlers < 2 && cities.length + settlers < wantCities && capLeft > 0 && mil >= Math.min(2, cities.length)) {
+    const siteless = g.jobsOn() && pl.noSiteTurn != null && g.turn - pl.noSiteTurn < 20;
+    if (settlers < 2 && !siteless && cities.length + settlers < wantCities && capLeft > 0 && mil >= Math.min(2, cities.length)) {
       // under jobs a settler costs a citizen: only cities of 3 or more give one up
-      const c = cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= (g.settings.aiSettlerMin ?? 3))).sort((a, b) => b.level - a.level)[0];
+      let c = cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= (g.settings.aiSettlerMin ?? 3))).sort((a, b) => b.level - a.level)[0];
+      // jobs: a lone city whose only soldier stands in it would never train anything; step the soldier out
+      if (!c && g.jobsOn()) c = stepOutGarrison(g, pid, cities.filter(c => c.level >= (g.settings.aiSettlerMin ?? 3) && g.canTrain(c, 'settler').why === 'City tile occupied'));
       if (c) {
         if (g.train(c, 'settler').ok) continue;
         // not enough labor yet: this city saves for the settler instead of spending on other things
@@ -815,7 +844,7 @@ function spend(g, pid, prof) {
     // e) military
     // build armies when below target, or when a city's labor would otherwise overflow
     const fullCity = cities.some(c => c !== saving && (c.labor || 0) >= g.laborCap(c) * 0.75 && !g.unitAt(c.idx));
-    if ((mil < wantMil + (g.turn > 30 ? cities.length : 0) || fullCity) && capLeft > 0) {
+    if ((mil < wantMil + (g.turn > 30 ? cities.length : 0) || fullCity) && milLeft > 0) {
       const c = cities.filter(c => c !== saving && !g.unitAt(c.idx)).sort((a, b) => enemiesNear(g, pid, b.idx, 8) - enemiesNear(g, pid, a.idx, 8))[0];
       if (c) { const k = bestMilitary(g, c, pl.gold); if (k && g.train(c, k).ok) continue; }
     }
@@ -833,9 +862,9 @@ function spend(g, pid, prof) {
       const short = g.jobsOn() && g.goodDemand(pid, prod) > (pl.lastMade?.[prod] || 0) + 1
         && !cities.some(x => x.buildings.includes(R.building) && g.staffOf(x, R.building) < SLOTS[R.building].n);
       if (have >= Math.max(1, Math.ceil(cities.length / 6)) * (short ? 2 : 1) || !canFeed) continue;
-      // under jobs a workshop needs free hands: pick the city with the most laborers
-      const c = cities.filter(c => g.isConnected(c) && g.canBuild(c, R.building).ok && (!g.jobsOn() || g.laborers(c) >= 1))
-        .sort((a, b) => g.jobsOn() ? g.laborers(b) - g.laborers(a) || b.level - a.level : b.level - a.level)[0];
+      // under jobs a workshop needs hands: a city of 3 or more, the biggest first
+      const c = cities.filter(c => g.isConnected(c) && g.canBuild(c, R.building).ok && (!g.jobsOn() || c.level >= 3))
+        .sort((a, b) => b.level - a.level)[0];
       if (c) { g.build(c, R.building); built = true; break; }
     }
     if (built) continue;

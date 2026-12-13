@@ -69,7 +69,7 @@ function sampleTurn() {
       goods, lost: p.lastOverflow || 0,
       stock: GOOD_KEYS.reduce((a, k) => a + (st[k] || 0), 0),
       gold: Math.round(p.gold), income: g.income(p.id),
-      know: +g.knowledgeRate(p.id).toFixed?.(1) || 0, techs: p.techs.length,
+      know: +g.knowledgeRate(p.id).total.toFixed(1), techs: p.techs.length,
       labor: Math.round(cs.reduce((a, c) => a + g.laborRate(c), 0)),
       laborers, specialists, worked, hungry, restless, rioting,
       comfort: cW ? +(cG / cW).toFixed(2) : null, luxury: lW ? +(lG / lW).toFixed(2) : null,
@@ -77,11 +77,28 @@ function sampleTurn() {
       units: g.units.filter(u => u.owner === p.id).length,
       wars: g.players.filter(q => q.id !== p.id && q.alive && g.hasMet(p.id, q.id) && g.relation(p.id, q.id).state === 'war').length,
       vassal: g.isVassal(p.id) ? 1 : 0,
+      armyFood: g.armyFood(p.id), armyHunger: p.armyHunger || 0, deserted: p.deserted || 0,
+      tileUse: p.lastTileUse || {}, ...fedCounts(cs),
     });
   }
   row.trade = (g.routes || []).reduce((a, r) => a + Object.values(r.last?.ab || {}).reduce((x, y) => x + y, 0) + Object.values(r.last?.ba || {}).reduce((x, y) => x + y, 0), 0);
   row.routes = (g.routes || []).length;
   out.series.push(row);
+}
+// tile buildings with an input: how many are worked, and how many were fed in full or with a substitute
+function fedCounts(cs) {
+  const r = { bigfarms: 0, mines: 0, fedFull: 0, fedSub: 0, workedInput: 0 };
+  for (const t of g.tiles) if (t.owner >= 0 && cs.some(c => c.owner === t.owner) && t.imp === 'bigfarm') r.bigfarms++;
+  if (!jobs) return r;
+  for (const c of cs) for (const t of g.jobs(c).tiles) {
+    const tl = g.tiles[t];
+    if (tl.imp === 'mine') r.mines++;
+    if (tl.imp !== 'mine' && tl.imp !== 'bigfarm') continue;
+    r.workedInput++;
+    if (tl.fedTurn >= g.turn - 1 && tl.fed === 'full') r.fedFull++;
+    if (tl.fedTurn >= g.turn - 1 && tl.fed === 'sub') r.fedSub++;
+  }
+  return r;
 }
 function frame() {
   out.frames.push({

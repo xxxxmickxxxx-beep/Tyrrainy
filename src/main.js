@@ -8,8 +8,29 @@ import { PRICE } from './trade.js';
 import { SLOTS, FOCUS } from './jobs.js';
 import {
   TERRAIN, SPECIALTY, SPECIALTY_KEYS, KIN_DIST, AFFINITY, UNITS, IMPROVEMENTS, BUILDINGS, WONDERS, TECHS, RESOURCES, TEMPERAMENTS, SUBSIDIES, SENSITIVITY,
-  STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, RECIPES, LUXURIES, BASKET, GROUPS, goodName, impYield, GRAND,
+  STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, RECIPES, LUXURIES, BASKET, GROUPS, goodName, impYield, GRAND, TILE_INPUTS, BARE_YIELD,
 } from './data.js';
+
+// jobs economy: what a worked tile gives, as text ("+2 food, +1 labor, +1 copper")
+const num = (n) => Math.round(n * 10) / 10;
+function outText(o) {
+  const p = [];
+  if (o.food) p.push(`+${num(o.food)} food`);
+  if (o.prod) p.push(`+${num(o.prod)} labor`);
+  if (o.good && o.n) p.push(`+${num(o.n)} ${STRATEGIC[o.good].name.toLowerCase()}`);
+  return p.join(', ') || 'nothing';
+}
+// the name of what stands on a tile: its improvement, or the bare terrain
+const tileKind = (t) => game.tiles[t].imp ? IMPROVEMENTS[game.tiles[t].imp].name : 'bare ' + TERRAIN[game.tiles[t].t].name.toLowerCase();
+// how a Large Farm or a mine was supplied last turn
+function fedText(t) {
+  const tl = game.tiles[t], TI = TILE_INPUTS[tl.imp];
+  if (!TI || !game.impWorks(t)) return '';
+  const want = STRATEGIC[TI.want].name.toLowerCase(), subs = TI.subs.map(k => STRATEGIC[k].name.toLowerCase()).join(' or ');
+  const st = tl.fedTurn >= game.turn - 1 ? tl.fed : null;
+  const now = st === 'full' ? `<b style="color:#7ddc6a">supplied with ${want}</b>` : st === 'sub' ? `<b style="color:#e0c050">making do with a substitute (half the bonus)</b>` : `<b style="color:#ff9a60">not supplied: base yield only</b>`;
+  return `Draws ${want} from the stockpile, 1 a turn (or ${subs} for half the bonus). Last turn: ${now}.`;
+}
 
 const $ = (id) => document.getElementById(id);
 const SAVE_KEY = 'tyrrainy-save-v1';
@@ -666,32 +687,35 @@ function citizensBlock(c, canAct) {
   // who works where
   const byImp = {};
   for (const t of j.tiles) {
-    const tl = game.tiles[t], g = game.tileYield(t);
-    const key = tl.imp;
-    const e = byImp[key] ||= { n: 0, pinned: 0, out: {} };
+    const o = game.tileOut(c, t), key = tileKind(t);
+    const e = byImp[key] ||= { n: 0, pinned: 0, out: { food: 0, prod: 0, goods: {} } };
     e.n++; if (game.pinnedTile(c, t)) e.pinned++;
-    const amt = g === 'food' ? game.tileFood(c, t) : 1;
-    e.out[g] = (e.out[g] || 0) + amt;
+    e.out.food += o.food; e.out.prod += o.prod;
+    if (o.good) e.out.goods[o.good] = (e.out.goods[o.good] || 0) + o.n;
   }
-  const rows = Object.entries(byImp).map(([k, e]) => `${e.n}× ${IMPROVEMENTS[k].name}${e.pinned ? ` <span title="pinned">📌${e.pinned > 1 ? e.pinned : ''}</span>` : ''} <span class="dim">(${Object.entries(e.out).map(([g, n]) => `+${n} ${STRATEGIC[g].name.toLowerCase()}`).join(', ')})</span>`);
+  const rows = Object.entries(byImp).map(([k, e]) => {
+    const parts = [outText({ food: e.out.food, prod: e.out.prod }), ...Object.entries(e.out.goods).map(([g, n]) => outText({ good: g, n }))].filter(x => x !== 'nothing');
+    return `${e.n}× ${k[0].toUpperCase() + k.slice(1)}${e.pinned ? ` <span title="pinned">📌${e.pinned > 1 ? e.pinned : ''}</span>` : ''} <span class="dim">(${parts.join(', ') || 'nothing'})</span>`;
+  });
   for (const b of game.slotsIn(c)) {
     const S = SLOTS[b], n = j.staff[b] || 0, pin = c.pins?.staff?.[b] || 0;
     const what = S.makes ? `makes ${n * (RECIPES[S.makes].jobsOut || 1)} ${STRATEGIC[S.makes].name.toLowerCase()}` : S.gold ? `+${S.gold * n} gold` : `+${S.knowledge * n} knowledge`;
     rows.push(`${S.job}s at the ${BUILDINGS[b].name}: <b>${n}</b>/${S.n} <span class="dim">(${what})</span>${pin ? ` <span title="pinned">📌${pin}</span>` : ''}${canAct ? ` <button data-act="staff" data-k="${b}" data-d="-1" title="Pin one fewer (the governor may still staff it)">−</button><button data-act="staff" data-k="${b}" data-d="1" title="Keep at least one more citizen here">+</button>` : ''}`);
   }
   const lab = game.laborers(c);
-  rows.push(`Laborers: <b>${lab}</b> <span class="dim">(+${lab} labor; everyone else adds a third)</span>`);
+  if (lab) rows.push(`Idle: <b>${lab}</b> <span class="dim">(no tile or building for them: +1 labor each)</span>`);
   h += `<div class="desc">${rows.join('<br>')}</div>`;
   const idle = game.workable(c).filter(t => !j.tiles.includes(t));
   if (idle.length) {
     const cnt = {};
-    for (const t of idle) cnt[game.tiles[t].imp] = (cnt[game.tiles[t].imp] || 0) + 1;
-    h += `<div class="desc dim">Not worked: ${Object.entries(cnt).map(([k, n]) => `${n}× ${IMPROVEMENTS[k].name}`).join(', ')}. Turn on Yields (<kbd>Y</kbd>) and click one on the map to place a citizen there.</div>`;
+    for (const t of idle) cnt[tileKind(t)] = (cnt[tileKind(t)] || 0) + 1;
+    const kinds = Object.entries(cnt).sort((a, b) => b[1] - a[1]);
+    h += `<div class="desc dim">Not worked: ${kinds.slice(0, 6).map(([k, n]) => `${n}× ${k}`).join(', ')}${kinds.length > 6 ? ', …' : ''}. Turn on Yields (<kbd>Y</kbd>) and click a tile on the map to place a citizen there.</div>`;
   }
   if (canAct) {
     h += `<div class="opts">${Object.entries(FOCUS).map(([k, F]) => `<button data-act="focus" data-k="${k}" ${(c.focus || 'balanced') === k ? 'class="primary"' : ''}>${F.name}</button>`).join('')}</div>`;
     const np = game.pinCount(c);
-    h += `<div class="desc dim">The governor reassigns citizens every turn: no starvation first, then growth, then what the realm is short of, then labor. Focus tilts it. Citizens you place stay put until their tile is pillaged, occupied or yields less.</div>`;
+    h += `<div class="desc dim">Every citizen works one tile or one building slot. The governor reassigns them every turn: no starvation first, then growth, then what the realm is short of, then labor. Focus tilts it. Citizens you place stay put until their tile is pillaged, occupied or yields less.</div>`;
     h += `<div class="opts"><button data-act="clearpins" ${np ? '' : 'disabled'}>Clear manual placements${np ? ` (${np})` : ''}<small>${np ? 'hand every placed citizen back to the governor' : 'no citizens placed by hand'}</small></button></div>`;
   } else h += `<div class="desc dim">Focus: ${(FOCUS[c.focus] || FOCUS.balanced).name}</div>`;
   return h;
@@ -851,8 +875,12 @@ function improveLine(i, k) {
   const g = impYield(k, game.tiles[i].res);
   if (!game.jobsOn()) return `+${game.improvePop(i, k)} pop${g ? `, +1 ${STRATEGIC[g].name.toLowerCase()}/turn` : ''}`;
   if (IMPROVEMENTS[k].consume) return `one-off harvest: +${game.improvePop(i, k)} pop worth of food`;
-  if (g === 'food') return `+${1 + game.improvePop(i, k)} food when a citizen works it`;
-  return g ? `+1 ${STRATEGIC[g].name.toLowerCase()}/turn when a citizen works it` : '';
+  const tl = game.tiles[i], bare = (BARE_YIELD[tl.t]?.food || 0) + (tl.river ? 1 : 0);
+  const TI = TILE_INPUTS[k], inp = TI ? ` · draws 1 ${STRATEGIC[TI.want].name.toLowerCase()}/turn (${TI.subs.map(x => STRATEGIC[x].name.toLowerCase()).join(' or ')} for half)` : '';
+  if (k === 'bigfarm') return `${Math.max(1, bare) + game.improvePop(i, 'farm')} food, +${TI.food} more when supplied${inp}`;
+  if (g === 'food') return `${Math.max(1, bare) + game.improvePop(i, k)} food when worked (bare: ${bare})`;
+  if (k === 'mine' && !g) return `+1 labor when worked, +${TI.good} more when supplied${inp}`;
+  return g ? `+1 ${STRATEGIC[g].name.toLowerCase()}/turn when worked${TI ? `, +${TI.good} more when supplied${inp}` : ''}` : '';
 }
 
 function tilePanel(i) {
@@ -879,8 +907,9 @@ function tilePanel(i) {
     const c = game.cityById(tl.ownerCity);
     if (c && game.workable(c).includes(i)) {
       const worked = game.jobs(c).tiles.includes(i), pinned = game.pinnedTile(c, i);
-      const g = game.tileYield(i), amt = g === 'food' ? game.tileFood(c, i) : 1;
-      h += `<div class="desc">${worked ? `Worked by a citizen of ${esc(c.name)}` : `Not worked: ${esc(c.name)} has no citizen here`}, yields +${amt} ${STRATEGIC[g].name.toLowerCase()} when worked.${pinned ? ' 📌 Placed by you.' : ''}</div>`;
+      h += `<div class="desc">${worked ? `Worked by a citizen of ${esc(c.name)}` : `Not worked: ${esc(c.name)} has no citizen here`}, yields ${outText(game.tileOut(c, i))} when worked.${pinned ? ' 📌 Placed by you.' : ''}</div>`;
+      const fd = fedText(i);
+      if (fd) h += `<div class="desc dim">${fd}</div>`;
       if (myTurn()) h += `<button data-act="pintile">${pinned ? 'Release (let the governor decide)' : 'Place a citizen here'}</button>`;
     }
   }
@@ -1260,7 +1289,11 @@ function showGoods() {
     const G = STRATEGIC[k];
     const inGroup = Object.entries(GROUPS).filter(([, ms]) => ms.includes(k)).map(([gk]) => gk);
     const users = [...Object.entries(UNITS).filter(([, U]) => U.needs?.[k] || inGroup.some(gk => U.needs?.[gk])).map(([, U]) => U.name + (U.needs?.[k] ? '' : '*')), ...Object.entries(BUILDINGS).filter(([, B]) => B.needs?.[k]).map(([, B]) => B.name), ...Object.entries(RECIPES).filter(([, R]) => R.inputs[k]).map(([p]) => '→ ' + STRATEGIC[p].name)];
-    if (k === 'food') users.unshift('cities of level 3+ (level − 2 each)');
+    if (k === 'food') users.unshift(game.jobsOn() ? `cities short of their own food; your army (1 per 2 soldiers beyond one per city: ${game.armyFood(pid)}/turn now${pl.armyHunger ? ', <b style="color:#ff8060">hungry!</b>' : ''})` : 'cities of level 3+ (level − 2 each)');
+    if (game.jobsOn()) for (const [imp, TI] of Object.entries(TILE_INPUTS)) {
+      if (TI.want === k) users.push(`${IMPROVEMENTS[imp].name} tiles`);
+      else if (TI.subs.includes(k)) users.push(`${IMPROVEMENTS[imp].name} tiles (for half)`);
+    }
     const bk = game.jobsOn() && BASKET.find(b => b.good === k);
     if (bk) users.unshift(`cities of level ${bk.from}+ (1 per ${Math.round(1 / bk.per)} citizens, a ${bk.tier})`);
     else if (!game.jobsOn() && LUXURIES.includes(k)) users.unshift('cities of level 4+ (1 each, −1 unrest)');
@@ -1307,7 +1340,16 @@ function chainModel(pid) {
     cons.push({ id: 'b', title: 'Construction', sub: 'one-off costs: ' + Object.keys(bldBy).map(k => STRATEGIC[k].name.toLowerCase()).join(', ') });
     for (const k of Object.keys(bldBy)) edges.push({ from: 'g:' + k, to: 'b', flow: 0, color: STRATEGIC[k].color, dashed: true });
   }
-  const fd = game.goodDemand(pid, 'food') - (sn.food || 0);
+  const fd = game.goodDemand(pid, 'food') - (sn.food || 0) - game.armyFood(pid);
+  if (game.jobsOn()) {
+    const af = game.armyFood(pid);
+    cons.push({ id: 'a:food', title: 'Army: food', sub: `${pl.lastArmyFood || 0} of ${af} eaten${pl.armyHunger ? ` — hungry ${pl.armyHunger} turn${pl.armyHunger > 1 ? 's' : ''}` : ''}`, short: !!pl.armyHunger });
+    edges.push({ from: 'g:food', to: 'a:food', flow: pl.lastArmyFood || 0, color: STRATEGIC.food.color });
+    const tu = pl.lastTileUse || {};
+    const ins = [...new Set(Object.values(TILE_INPUTS).flatMap(TI => [TI.want, ...TI.subs]))];
+    cons.push({ id: 't:in', title: 'Tiles: large farms, mines', sub: `${Object.entries(tu).map(([k, n]) => `${n} ${STRATEGIC[k].name.toLowerCase()}`).join(', ') || 'nothing'} used last turn` });
+    for (const k of ins) edges.push({ from: 'g:' + k, to: 't:in', flow: tu[k] || 0, color: STRATEGIC[k].color, alt: !Object.values(TILE_INPUTS).some(TI => TI.want === k) });
+  }
   const hungry = game.cities.filter(c => c.owner === pid && c.hunger > 0.3).length;
   cons.push({ id: 'c:food', title: 'Cities: food', sub: `eat ${pl.lastEaten || 0} of ${fd} wanted${hungry ? ` — ${hungry} hungry` : ''}`, short: hungry > 0 });
   edges.push({ from: 'g:food', to: 'c:food', flow: pl.lastEaten || 0, color: STRATEGIC.food.color });
@@ -1587,9 +1629,9 @@ function showHelp() {
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
   <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
-  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works an improved tile, staffs a workshop, Shrine or Market, or labors. An improvement yields only while someone works it. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
-  <li>Your unit cap is the sum of (city level + 1). Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.</li></ul>
+  <li>Your unit cap is the sum of (city level + 1). ${game?.jobsOn?.() ? 'In the jobs economy units cost no gold: they eat food (see above).' : 'Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.'}</li></ul>
   <h3>Labor</h3>
   <p>Every city has its own <b>labor</b> (⚒): 2 + its level per turn, +1 for the capital, +1 with its specialty building, halved while hungry, and it stores up to 4 turns' worth. Units, buildings and wonders cost the city's labor, tile improvements and repairs cost the labor of the city that works the tile, and nothing is built with gold any more. A city may complete as many projects in a turn as its labor allows. If it's short, you can <b>hurry</b> the work: each missing labor point costs 3 gold, and each project already completed in that city this turn makes hurrying 50% dearer. The button shows the price. So big, developed cities build armies and wonders, frontier towns develop slowly unless you pay, and losing a core city costs you making power, not just taxes.</p>
   <h3>Upgrades</h3><p>A unit standing in one of your cities can be re-equipped as a later type (Warrior → Swordsman → Legionary, Defender → Legionary, Rider → Knight, Slinger → Archer). It costs the difference in labor (at least 2) from that city plus the new type's goods, keeps veteran status and its share of health, and uses the unit's turn.</p>

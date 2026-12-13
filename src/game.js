@@ -283,6 +283,7 @@ export class Game {
   }
   // Armies cost upkeep: each city supports 2 units for free, every extra unit costs 1 gold per turn.
   upkeep(pid) {
+    if (this.jobsOn()) return 0; // jobs economy: armies eat food instead (feedArmy)
     const n = this.units.filter(u => u.owner === pid).length;
     const free = this.cities.filter(c => c.owner === pid).length * 2;
     return Math.max(0, n - free);
@@ -398,8 +399,8 @@ export class Game {
   buildingCost(city, b) { return BUILDINGS[b].cost; }
   // ---- labor: each city's local making power (gold-role pass, phase 2)
   laborRate(city) {
-    // jobs economy: laborers give 1 each, everyone else a third (they still lend a hand)
-    let r = 2 + (this.jobsOn() ? this.laborers(city) + Math.floor((city.level - this.laborers(city)) / 3) : city.level) + (city.capital ? 1 : 0);
+    // jobs economy: labor comes from the worked tiles' yields, plus 1 for each idle citizen
+    let r = 2 + (this.jobsOn() ? this.laborers(city) + this.tileLabor(city) : city.level) + (city.capital ? 1 : 0);
     if (city.buildings.includes(SPECIALTY[city.specialty].building)) r += 1;
     if (city.hunger > 0.3) r = Math.ceil(r / 2);
     return r;
@@ -689,7 +690,7 @@ export class Game {
     const keep = new Set();
     const tiles = this.within(city.idx, 2);
     for (const [k, I] of Object.entries(IMPROVEMENTS)) {
-      if (!I.tech || !known.has(I.tech)) continue;
+      if (!I.tech || !known.has(I.tech) || (I.jobsOnly && !this.jobsOn())) continue;
       if (tiles.some(t => I.terrain.includes(this.tiles[t].t) && (!I.requires || [].concat(I.resource).includes(this.tiles[t].res)))) keep.add(I.tech);
     }
     for (const b of city.buildings) if (BUILDINGS[b]?.tech && known.has(BUILDINGS[b].tech)) keep.add(BUILDINGS[b].tech);
@@ -1159,9 +1160,12 @@ export class Game {
   // ------------------------------------------------------------ improvements
   improvementsFor(pid, i) {
     const tl = this.tiles[i];
-    if (tl.owner !== pid || tl.city >= 0 || tl.imp) return [];
+    if (tl.owner !== pid || tl.city >= 0) return [];
+    // an improved tile only takes an upgrade of what it has (jobs economy: Farm -> Large Farm)
+    if (tl.imp) return this.jobsOn() && !tl.damaged ? Object.keys(IMPROVEMENTS).filter(k => IMPROVEMENTS[k].upgradeOf === tl.imp && IMPROVEMENTS[k].terrain.includes(tl.t)) : [];
     const out = [];
     for (const [k, I] of Object.entries(IMPROVEMENTS)) {
+      if (I.upgradeOf || (I.jobsOnly && !this.jobsOn())) continue;
       if (!I.terrain.includes(tl.t)) continue;
       if ((I.consume || I.requires) && !resMatches(I, tl.res)) continue;
       if (k === 'irrigate' && !(tl.river || tl.res === 'oasis' || this.neighbors(i).some(n => this.tiles[n].river || this.tiles[n].res === 'oasis'))) continue;
@@ -1236,7 +1240,9 @@ export class Game {
     const parts = [];
     const mine = this.cities.filter(c => c.owner === pid);
     if (!mine.length) return { total: 0, parts };
-    parts.push(['Cities', mine.reduce((a, c) => a + 0.5 + 0.5 * c.level, 0)]);
+    // jobs cities run about twice the size, so each citizen teaches half as much (goods in use make up the rest)
+    const perLevel = this.jobsOn() ? 0.25 : 0.5;
+    parts.push(['Cities', mine.reduce((a, c) => a + 0.5 + perLevel * c.level, 0)]);
     if (mine.some(c => c.capital)) parts.push(['Capital', 1]);
     const halls = mine.reduce((a, c) => a + (c.buildings.includes('temple') ? 2 : 0) + (c.buildings.includes('market') ? 2 : 0), 0);
     if (halls) parts.push(['Shrines & Markets', halls]);
@@ -1251,6 +1257,11 @@ export class Game {
       ideas += this.related(this.players[pid].culture, this.players[other].culture) ? 1 : 2;
     }
     if (ideas) parts.push(['Trade routes (ideas)', ideas]);
+    // jobs economy: a city learns from the kinds of goods it used in the last 5 turns
+    if (this.jobsOn()) {
+      const v = mine.reduce((a, c) => a + Math.min(2, 0.25 * Object.values(c.usedAt || {}).filter(t => t > this.turn - 5).length), 0);
+      if (v) parts.push(['Goods in use', v]);
+    }
     let base = parts.reduce((a, x) => a + x[1], 0);
     if (this.has(pid, 'philosophy')) { parts.push(['Philosophy ×1.25', base * 0.25]); base *= 1.25; }
     if (this.hasGrand(pid, 'library')) { parts.push(['Great Library ×1.25', base * 0.25]); base *= 1.25; }
@@ -1455,6 +1466,18 @@ export class Game {
     if (roll === 2) {
       for (const t of this.within(u.idx, 5)) pl.explored[t] = 1;
       this.addLog(`${pl.name} found an old map`, pl.id, u.idx); return;
+    }
+    // jobs economy: survivors join the nearest of your cities (or their stores feed your stockpile)
+    if (roll === 4 && this.jobsOn()) {
+      const c = this.cities.filter(c => c.owner === u.owner).sort((a, b) => this.dist(a.idx, u.idx) - this.dist(b.idx, u.idx))[0];
+      if (c && this.dist(c.idx, u.idx) <= 8) {
+        c.level++; this.assignJobs(c);
+        if (c.level === 4) this.claimTerritory(c);
+        this.addLog(`${pl.name} found survivors in the ruins: they settle in ${c.name} (+1 citizen)`, pl.id, u.idx); return;
+      }
+      const st = this.stock(u.owner), f = 4 + this.rng.int(5);
+      st.food = Math.min(this.stockCap(u.owner), st.food + f);
+      this.addLog(`${pl.name} found old grain stores in the ruins: +${f} food`, pl.id, u.idx); return;
     }
     const g = 6 + this.rng.int(8);
     pl.gold += g;
