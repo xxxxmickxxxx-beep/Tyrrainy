@@ -6,6 +6,7 @@ import { MAP_SIZES, MAP_TYPES } from './mapgen.js';
 import { ROOTS } from './culture.js';
 import { PRICE } from './trade.js';
 import { SLOTS, FOCUS } from './jobs.js';
+import { CLASSES, CLASS_NAME, CLASS_BASKET, GOVERNMENTS, GOV_FALL } from './classes.js';
 import { EXTORT_N, EXTORT_TURNS } from './diplomacy.js';
 import {
   TERRAIN, SPECIALTY, SPECIALTY_KEYS, KIN_DIST, AFFINITY, UNITS, IMPROVEMENTS, BUILDINGS, WONDERS, TECHS, RESOURCES, TEMPERAMENTS, SUBSIDIES, SENSITIVITY,
@@ -374,6 +375,7 @@ function initInput() {
     else if (e.key === 't' || e.key === 'T') showTech();
     else if (e.key === 'd' || e.key === 'D') showDiplomacy();
     else if (e.key === 'g' || e.key === 'G') showGoods();
+    else if (e.key === 'o' || e.key === 'O') showGov();
     else if (e.key === 'p' || e.key === 'P') showChains();
     else if (e.key === 'y' || e.key === 'Y') { $('mapYields').checked = !$('mapYields').checked; R.showYields = $('mapYields').checked; R.dirty = true; }
     else if (e.key === 'l' || e.key === 'L') { $('mapLabels').checked = !$('mapLabels').checked; R.showLabels = $('mapLabels').checked; R.dirty = true; }
@@ -393,6 +395,7 @@ function initInput() {
   $('mapLabels').onchange = () => { R.showLabels = $('mapLabels').checked; R.dirty = true; };
   $('mapYields').onchange = () => { R.showYields = $('mapYields').checked; R.dirty = true; };
   $('btnTribes').onclick = showTribes;
+  $('tribeHome').onclick = showGov;
   $('btnDiplo').onclick = showDiplomacy;
   $('goodsBar').onclick = showGoods;
   $('knowStat').onclick = showTech;
@@ -567,7 +570,9 @@ function updateTopbar() {
   $('tribeChip').style.background = pl.color;
   $('tribeChip').style.borderColor = pl.color2 || '#111';
   $('tribeName').textContent = pl.name;
-  $('tribeHome').textContent = SPECIALTY[pl.home].name + ' people';
+  $('tribeHome').textContent = SPECIALTY[pl.home].name + ' people' + (game.jobsOn() ? ' · ' + GOVERNMENTS[game.govOf(pl.id)].name : '');
+  $('tribeHome').title = game.jobsOn() ? 'Government and classes (O)' : '';
+  $('tribeHome').style.cursor = game.jobsOn() ? 'pointer' : '';
   $('tribeHome').style.background = SPECIALTY[pl.home].color;
   $('tribeHome').style.color = '#111';
   $('gold').textContent = pl.gold;
@@ -673,6 +678,8 @@ function basketBlock(c) {
     return `<div class="row"><span>${label}</span><span>${ks.map(b => `${f(B.got[b.good] || 0)}/${f(B.want[b.good])} ${STRATEGIC[b.good].name.toLowerCase()}`).join(', ')} · ${eff}</span></div>`;
   };
   let h = tier('comfort', 'Comforts') + tier('luxury', 'Luxuries');
+  const C = game.classesOf(c), pc = v => v == null ? '—' : Math.round(v * 100) + '%';
+  h += `<div class="row"><span>Classes</span><span>${CLASSES.filter(k => C[k] > 0.05).map(k => { const F = c.classFill?.[k] || {}; return `${f(C[k])} ${CLASS_NAME[k].toLowerCase()} <span class="dim">(comforts ${pc(F.comfort)}, luxuries ${pc(F.luxury)})</span>`; }).join(', ')}</span></div>`;
   if (!game.isConnected(c)) h += `<div class="desc dim">Cut off: it gets nothing from the stockpile.</div>`;
   return h;
 }
@@ -1322,13 +1329,44 @@ function subjectsHTML(pid, mine) {
 }
 
 // ------------------------------------------------------------ goods
+// Government and classes (jobs economy)
+function showGov() {
+  if (!game || !game.jobsOn()) return;
+  const pid = R.viewer, pl = game.players[pid], cur = game.govOf(pid), G = GOVERNMENTS[cur];
+  const M = game.classMood(pid), pc = v => Math.round(v * 100) + '%';
+  const fills = {};
+  for (const k of CLASSES) { fills[k] = { c: [0, 0], l: [0, 0] }; }
+  for (const c of game.cities) if (c.owner === pid) { const C = game.classesOf(c); for (const k of CLASSES) { const F = c.classFill?.[k]; if (!F || !C[k]) continue; if (F.comfort != null) { fills[k].c[0] += C[k] * F.comfort; fills[k].c[1] += C[k]; } if (F.luxury != null) { fills[k].l[0] += C[k] * F.luxury; fills[k].l[1] += C[k]; } } }
+  let h = `<h2>Government: ${G.name}</h2><p>Backed by the <b>${CLASS_NAME[G.base].toLowerCase()}</b>, whose comforts and luxuries are served first when goods run short, and whose mood counts for more. ${G.perk}</p>`;
+  if (pl.disorder > 0) h += `<p style="color:#ff9a60">Disorder after the change of government: +2 unrest in every city for ${pl.disorder} more turn${pl.disorder > 1 ? 's' : ''}.</p>`;
+  if (pl.govUnhappy) h += `<p style="color:#ff9a60">The ${CLASS_NAME[G.base].toLowerCase()} have been discontented for ${pl.govUnhappy} of ${GOV_FALL.turns} turns. If it goes on, the government falls.</p>`;
+  if (pl.elitePlot) h += `<p style="color:#ff9a60">The elites have been plotting for ${pl.elitePlot} of ${GOV_FALL.coupTurns} turns.</p>`;
+  h += `<table class="tribes"><tr><th>Class</th><th>Citizens</th><th>Wants (per head)</th><th>Comforts met</th><th>Luxuries met</th><th>Discontent</th></tr>`;
+  for (const k of CLASSES) {
+    const F = fills[k], wants = CLASS_BASKET[k].map(b => `${STRATEGIC[b.good].name.toLowerCase()} ${b.per >= 1 / 2 ? '1/2' : '1/' + Math.round(1 / b.per)}${b.from > 1 ? ` (level ${b.from}+)` : ''}`).join(', ');
+    const m = M[k].mood;
+    h += `<tr><td><b>${CLASS_NAME[k]}</b>${k === G.base ? ' ★' : ''}</td><td>${Math.round(M[k].n)}</td><td class="dim">${wants}</td><td>${F.c[1] ? pc(F.c[0] / F.c[1]) : '—'}</td><td>${F.l[1] ? pc(F.l[0] / F.l[1]) : '—'}</td><td style="color:${m >= GOV_FALL.mood ? '#ff8060' : m > 1 ? '#ffc060' : '#7ddc6a'}">${m.toFixed(1)}</td></tr>`;
+  }
+  h += `</table><p class="dim">Commoners work tiles, artisans staff city buildings, and elites hold about 1 seat per 5 citizens (+1 in a capital of level 3+). A city's class mix follows its jobs slowly. Discontent: 2 × comforts missing − 2 × luxuries met + half the city's unrest. A government falls when its base stays at ${GOV_FALL.mood}+ for ${GOV_FALL.turns} turns; elites shut out of power seize it after ${GOV_FALL.coupTurns}. A new government is safe from both for ${GOV_FALL.cooldown} turns.</p><h4>Reform</h4><div class="opts">`;
+  for (const [k, X] of Object.entries(GOVERNMENTS)) {
+    if (k === cur) continue;
+    const chk = game.canReform(pid, k);
+    h += `<button data-reform="${k}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${X.name} <small>backed by ${CLASS_NAME[X.base].toLowerCase()}. ${X.perk} ${GOV_FALL.disorder} turns of disorder.${chk.ok ? '' : ' ' + esc(chk.why)}</small></button>`;
+  }
+  openModal(h + '</div>');
+  for (const b of document.querySelectorAll('[data-reform]')) b.onclick = () => {
+    if (!confirm(`Reform into a ${GOVERNMENTS[b.dataset.reform].name.toLowerCase()}? Every city gets +2 unrest for ${GOV_FALL.disorder} turns.`)) return;
+    const r = game.reform(pid, b.dataset.reform); if (!r.ok) toast(r.why); refreshAll(); showGov();
+  };
+}
+
 function showGoods() {
   if (!game) return;
   const pid = R.viewer, pl = game.players[pid];
   const st = game.stock(pid), prod = game.production(pid), need = { ...game.supplyNeed(pid) }, lost = game.stranded(pid), cap = game.stockCap(pid);
   for (const gk of Object.keys(GROUPS)) if (need[gk]) { const m = game.preferredMember(pid, gk); need[m] = (need[m] || 0) + need[gk]; }
   let h = `<h2>Strategic goods <button id="btnChains" style="float:right;margin-right:40px;font-size:13px">Production chains (P)</button></h2><p class="dim">Goods come from deposits worked by improvements (at most 2 of a good per city, doubled by its specialty building) and flow into one national stockpile (cap ${cap}: 8 + 2 per city), but only from cities connected to your capital. They are spent to train advanced units and raise buildings, and every 4 units that needed a good keep consuming 1 per turn as supply. Cities of level 3+ <b>eat</b> food (level − 2 each). Hungry cities stop growing and grow restless, and cut-off cities eat only what they grow. Cities of level 4+ take one of each <b>luxury</b> (cloth, spice), largest first, and each calms them by 1. Cities of level 6+ with none grumble.</p>`;
-  if (game.jobsOn()) h = h.replace(/Cities of level 3\+ <b>eat<\/b>.*?grumble\./, `Cities draw food from the stockpile only when their own farms fall short. Cities also consume goods by size: <b>comforts</b> (${BASKET.filter(b => b.tier === 'comfort').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}) and <b>luxuries</b> (${BASKET.filter(b => b.tier === 'luxury').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}). Each good is shared out in proportion to what cities want. Unmet comforts raise unrest by up to 2 and fully met ones calm by 1; luxuries calm by up to 2. The stockpile keeps one turn's surplus food (${game.foodCap(pid)} now, +5 per Granary); food past it is sold along your trade routes${pl.lastFoodSold ? ` (${pl.lastFoodSold} last turn)` : ''} or spoils${pl.lastFoodSpoiled ? ` (${pl.lastFoodSpoiled} last turn)` : ''}.${game.leviesOf(pid).map(l => ` ${l.from === pid ? `You pay the ${esc(game.players[l.to].name)}` : `The ${esc(game.players[l.from].name)} pay you`} ${l.n} ${STRATEGIC[l.k].name.toLowerCase()} a turn until turn ${l.until}.`).join('')}`);
+  if (game.jobsOn()) h = h.replace(/Cities of level 3\+ <b>eat<\/b>.*?grumble\./, `Cities draw food from the stockpile only when their own farms fall short. Each class in each city consumes its own <b>comforts</b> and <b>luxuries</b>: commoners cloth (from level 3) and spice (level 5); artisans tools and fine goods; elites cloth, bronze, spice and fine goods (see Government, O). Your government's base class is served first when a good runs short; the rest share what is left in proportion to what they want. Unmet comforts raise unrest by up to 2 and fully met ones calm by 1; luxuries calm by up to 2. The stockpile keeps one turn's surplus food (${game.foodCap(pid)} now, +5 per Granary); food past it is sold along your trade routes${pl.lastFoodSold ? ` (${pl.lastFoodSold} last turn)` : ''} or spoils${pl.lastFoodSpoiled ? ` (${pl.lastFoodSpoiled} last turn)` : ''}.${game.leviesOf(pid).map(l => ` ${l.from === pid ? `You pay the ${esc(game.players[l.to].name)}` : `The ${esc(game.players[l.from].name)} pay you`} ${l.n} ${STRATEGIC[l.k].name.toLowerCase()} a turn until turn ${l.until}.`).join('')}`);
   h += `<table class="tribes"><tr><th>Good</th><th>Stock</th><th>Produced</th><th>Made / used</th><th>Army supply</th><th>Cities ${game.jobsOn() ? 'use' : 'eat'}</th><th>Stranded</th><th>Comes from</th><th>Used by</th></tr>`;
   for (const k of GOOD_KEYS) {
     if (!game.jobsOn() && RECIPES[k]?.jobs) continue;
@@ -1675,7 +1713,7 @@ function showHelp() {
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
   <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
-  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary, which any city can build; plains cities also get +1 food per worked farm from theirs); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 5 unrest for comforts and 4 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities. Buildings cost gold upkeep each turn: a tenth of their build cost (a 5-labor building costs 0.5), half for a job building nobody works, with the first 1 gold in each city free. From a city's panel you can <b>idle</b> a building (it stops working and pays half upkeep; waking it costs a quarter of its build in labor) or <b>abandon</b> it (no upkeep, but it falls into ruin after 20 turns; restoring it before then costs half its build). An empty treasury idles buildings on its own, empty job buildings first, then the costliest; calming buildings are spared.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary, which any city can build; plains cities also get +1 food per worked farm from theirs); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Citizens fall into three <b>classes</b>: commoners work tiles, artisans staff city buildings, and elites hold about 1 seat per 5 citizens (+1 in a capital of level 3+); a city's mix follows its jobs slowly. Each class wants its own goods: commoners cloth (from level 3) and spice (from level 5), artisans tools and fine goods, elites cloth, bronze, spice and fine goods. A city's comforts and luxuries met are its classes' averaged by head count and by the weight your <b>government</b> gives each (open it with O or by clicking your people's tag). A Chiefdom (elites) feeds two soldiers per city; a Merchant council (artisans) gets an extra trade route, fuller routes and more from workshops; an Assembly (commoners) grows and works faster but elites resent it. The government serves its base first when goods run short. If the base stays discontented for 8 turns the government falls to the class with the most weight, and elites shut out of power seize it after 10; each change brings 3 turns of disorder (+2 unrest everywhere). You can also reform deliberately, once every 20 turns. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 5 unrest for comforts and 4 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities. Buildings cost gold upkeep each turn: a tenth of their build cost (a 5-labor building costs 0.5), half for a job building nobody works, with the first 1 gold in each city free. From a city's panel you can <b>idle</b> a building (it stops working and pays half upkeep; waking it costs a quarter of its build in labor) or <b>abandon</b> it (no upkeep, but it falls into ruin after 20 turns; restoring it before then costs half its build). An empty treasury idles buildings on its own, empty job buildings first, then the costliest; calming buildings are spared.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
   <li>Your unit cap is the sum of (city level + 1). ${game?.jobsOn?.() ? 'In the jobs economy units cost no gold: they eat food (see above).' : 'Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.'}</li></ul>
   <h3>Labor</h3>

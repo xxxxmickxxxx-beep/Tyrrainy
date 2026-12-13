@@ -12,6 +12,8 @@ const size = args.size || 'tiny', turns = +(args.turns || 300), economy = args.e
 const seed = args.seed || 'econ', frameEvery = +(args.frame || 5);
 const t0 = Date.now();
 const g = Game.create({ economy, size, players: +(args.players || 4), humans: 0, seed, mapType: args.type || 'continents', turnLimit: turns, ...(args.settlerMin ? { aiSettlerMin: +args.settlerMin } : {}) });
+// gold gifts between realms, for the treasury report (cumulative per player)
+const gifts = {}; { const gg = g.giveGold.bind(g); g.giveGold = (a, b, n) => { const r = gg(a, b, n); if (r.ok) { (gifts[a] ||= { in: 0, out: 0 }).out += r.amount; (gifts[b] ||= { in: 0, out: 0 }).in += r.amount; } return r; }; }
 const jobs = economy === 'jobs';
 const terr = Object.keys(TERRAIN);
 const out = {
@@ -69,7 +71,8 @@ function sampleTurn() {
       food, eat, stored, foodStock: st.food || 0,
       goods, lost: p.lastOverflow || 0,
       stock: GOOD_KEYS.reduce((a, k) => a + (st[k] || 0), 0),
-      gold: Math.round(p.gold), income: g.income(p.id), upkeep: g.upkeep(p.id),
+      gold: Math.round(p.gold), income: g.income(p.id), upkeep: g.upkeep(p.id), giftsIn: gifts[p.id]?.in || 0, giftsOut: gifts[p.id]?.out || 0,
+      gov: g.govOf && g.jobsOn() ? g.govOf(p.id) : null, govChanges: p.govChanges || 0, classes: g.classMood && g.jobsOn() ? Object.fromEntries(Object.entries(g.classMood(p.id)).map(([k, v]) => [k, [Math.round(v.n), +v.mood.toFixed(2)]])) : null,
       buildings: cs.reduce((a, c) => a + c.buildings.length, 0), idle: cs.reduce((a, c) => a + Object.keys(c.idleB || {}).length, 0), ruined: cs.reduce((a, c) => a + Object.keys(c.ruinB || {}).length, 0),
       know: +g.knowledgeRate(p.id).total.toFixed(1), techs: p.techs.length,
       labor: Math.round(cs.reduce((a, c) => a + g.laborRate(c), 0)),

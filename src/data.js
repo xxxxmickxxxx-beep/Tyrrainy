@@ -247,16 +247,15 @@ export const RECIPES = {
 // Raw inputs: goods only worth keeping to feed a workshop. Goods used for themselves (cloth,
 // stone) are not, even where a jobs-economy workshop also takes them.
 export const INPUT_GOODS = new Set(Object.values(RECIPES).filter(r => !r.jobs).flatMap(r => Object.keys(r.inputs)));
-// What a city consumes each turn under the jobs economy (one class for now): once a city
-// reaches `from`, each citizen uses `per` of the good a turn. Comforts unmet press on a city;
-// luxuries met calm it. Food, the need, is handled by growth.
+// The goods cities consume under the jobs economy, by tier. Who wants how much is per class:
+// see CLASS_BASKET in classes.js. `from` is the city level at which the good is first wanted.
 export const BASKET = [
-  { good: 'tools', tier: 'comfort', from: 3, per: 1 / 8 },
-  { good: 'cloth', tier: 'comfort', from: 4, per: 1 / 10 },
-  { good: 'spice', tier: 'luxury', from: 6, per: 1 / 12 },
-  { good: 'finery', tier: 'luxury', from: 6, per: 1 / 12 },
+  { good: 'tools', tier: 'comfort', from: 1 },
+  { good: 'cloth', tier: 'comfort', from: 1 },
+  { good: 'bronze', tier: 'comfort', from: 3 },
+  { good: 'spice', tier: 'luxury', from: 1 },
+  { good: 'finery', tier: 'luxury', from: 1 },
 ];
-export function basketWant(level, b) { return level >= b.from ? level * b.per : 0; }
 // improvement -> good it yields: fixed, or chosen by the tile's resource
 export const IMP_YIELD = {
   mine: { byRes: { copper: 'copper', tin: 'tin', iron: 'ironore' } }, bogpit: { good: 'ironore', res: 'iron' }, pasture: { byRes: { horses: 'horses', sheep: 'wool' } },

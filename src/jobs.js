@@ -46,7 +46,7 @@ export const jobsMethods = {
     const fill = (t) => B[t] ?? 1;
     return 1 - GROWTH_CAP.needs + GROWTH_CAP.needs * (fill('comfort') + fill('luxury')) / 2;
   },
-  growthCap(c) { return Math.max(1, Math.round(c.level * this.growthFactor(c))); },
+  growthCap(c) { return Math.max(1, Math.round(c.level * this.growthFactor(c))) + (this.govIs(c.owner, 'assembly') ? 1 : 0); },
   growthNeed(c) { return Math.round(1 + c.level + 0.75 * c.level * c.level); },
   // ---- what a worked tile yields: { food, prod, good, n }. A bare tile gives its terrain's
   // small yield; an improvement keeps the tile's labor and adds food or a good. A food

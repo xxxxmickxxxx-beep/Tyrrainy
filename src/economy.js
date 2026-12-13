@@ -1,6 +1,7 @@
 // Strategic goods: production at deposits, a capped national stockpile, connectivity to the
 // capital, and hard requirements for advanced units and buildings. Mixed into Game.prototype.
-import { TERRAIN, STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, UNITS, RECIPES, INPUT_GOODS, LUXURIES, GROUPS, GOOD_TECH, goodName, impYield, BASKET, basketWant, TILE_INPUTS } from './data.js';
+import { CLASSES, GOVERNMENTS } from './classes.js';
+import { TERRAIN, STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, UNITS, RECIPES, INPUT_GOODS, LUXURIES, GROUPS, GOOD_TECH, goodName, impYield, BASKET, TILE_INPUTS } from './data.js';
 import { PRICE } from './trade.js';
 
 export const CITY_GOOD_CAP = 2; // per good per city, before its specialty building doubles it
@@ -249,7 +250,7 @@ export const economyMethods = {
     let n = 0;
     for (const u of this.units) if (u.owner === pid && !UNITS[u.type].traits?.includes('settler')) n++;
     // each city feeds one soldier from its own fields: only the rest draw on the stockpile
-    const free = this.cities.filter(c => c.owner === pid).length;
+    const free = this.cities.filter(c => c.owner === pid).length * (this.govIs(pid, 'chiefdom') ? 2 : 1);
     return Math.ceil(Math.max(0, n - free) / 2);
   },
   // How many more units the realm's food can carry: twice the spare food a turn (stockpile
@@ -320,12 +321,13 @@ export const economyMethods = {
     }
     return used;
   },
-  // ---- baskets (jobs economy): each connected city wants goods by its size (BASKET). Each
-  // good is shared out in proportion to what cities want; c.basket records the fill of each
-  // tier (0..1, or null if the city wants nothing of that tier yet).
+  // ---- baskets (jobs economy): each class of each connected city wants goods (CLASS_BASKET).
+  // The government's base class is served first; the rest share what is left in proportion to
+  // their wants. c.basket records each tier's fill for the city (0..1, null if nothing wanted),
+  // averaged over classes by head count and government weight; c.classFill has each class's.
   basketOf(c) {
     const want = {};
-    for (const b of BASKET) { const n = basketWant(c.level, b); if (n) want[b.good] = n; }
+    for (const w of Object.values(this.classWants(c))) for (const [k, n] of Object.entries(w)) want[k] = (want[k] || 0) + n;
     return want;
   },
   // the goods of a tier a city lacks (comfort) or gets (luxury), for the unrest breakdown
@@ -338,26 +340,43 @@ export const economyMethods = {
     const st = this.stock(pid), pl = this.players[pid];
     const conn = this.connectedCities(pid);
     const mine = this.cities.filter(c => c.owner === pid);
-    const total = {}, used = {}, ratio = {};
+    const gov = GOVERNMENTS[this.govOf(pid)], base = gov.base;
+    for (const c of mine) this.classTick(c);
+    const wants = new Map(mine.map(c => [c, this.classWants(c)]));
+    const total = {}, first = {}, used = {}, ratio = {}, rFirst = {}, rRest = {};
     pl.basketCarry = pl.basketCarry || {};
-    for (const c of mine) if (conn.has(c.id)) for (const [k, n] of Object.entries(this.basketOf(c))) total[k] = (total[k] || 0) + n;
+    for (const c of mine) if (conn.has(c.id)) for (const [cls, w] of Object.entries(wants.get(c))) for (const [k, n] of Object.entries(w)) {
+      total[k] = (total[k] || 0) + n;
+      if (cls === base) first[k] = (first[k] || 0) + n;
+    }
     for (const [k, w] of Object.entries(total)) {
       // wants are fractional: the remainder carries to next turn while the realm keeps up
       const due = w + (pl.basketCarry[k] || 0), whole = Math.floor(due + 1e-9);
-      if (st[k] >= whole) { st[k] -= whole; pl.basketCarry[k] = due - whole; ratio[k] = 1; if (whole) used[k] = whole; }
-      else { const n = st[k]; st[k] = 0; pl.basketCarry[k] = 0; ratio[k] = n / due; if (n) used[k] = n; }
+      if (st[k] >= whole) { st[k] -= whole; pl.basketCarry[k] = due - whole; ratio[k] = rFirst[k] = rRest[k] = 1; if (whole) used[k] = whole; continue; }
+      const n = st[k]; st[k] = 0; pl.basketCarry[k] = 0; ratio[k] = n / due; if (n) used[k] = n;
+      // short: the government's base takes its share first
+      const f = first[k] || 0, toFirst = Math.min(n, f);
+      rFirst[k] = f ? toFirst / f : 1;
+      rRest[k] = w - f > 1e-9 ? (n - toFirst) / (w - f) : 1;
     }
     for (const k of Object.keys(pl.basketCarry)) if (!total[k]) delete pl.basketCarry[k];
     for (const c of mine) {
-      const want = this.basketOf(c), got = {};
+      const W = wants.get(c), C = this.classesOf(c), want = {}, got = {};
       const fill = { comfort: [0, 0], luxury: [0, 0] };
-      for (const b of BASKET) {
-        const w = want[b.good] || 0;
-        if (!w) continue;
-        const g = conn.has(c.id) ? w * ratio[b.good] : 0;
-        got[b.good] = g;
-        if (g > 0) this.markUsed(c, b.good);
-        fill[b.tier][0] += g; fill[b.tier][1] += w;
+      c.classFill = {};
+      for (const cls of CLASSES) {
+        const r = cls === base ? rFirst : rRest, F = { comfort: [0, 0], luxury: [0, 0] };
+        for (const [k, w] of Object.entries(W[cls])) {
+          const g = conn.has(c.id) ? w * r[k] : 0;
+          want[k] = (want[k] || 0) + w; got[k] = (got[k] || 0) + g;
+          if (g > 0) this.markUsed(c, k);
+          const t = BASKET.find(b => b.good === k).tier;
+          F[t][0] += g; F[t][1] += w;
+        }
+        const cf = { comfort: F.comfort[1] ? F.comfort[0] / F.comfort[1] : null, luxury: F.luxury[1] ? F.luxury[0] / F.luxury[1] : null };
+        c.classFill[cls] = cf;
+        const wt = (C[cls] || 0) * gov.w[cls];
+        for (const t of ['comfort', 'luxury']) if (cf[t] != null && wt > 0) { fill[t][0] += wt * cf[t]; fill[t][1] += wt; }
       }
       c.lux = [];
       c.basket = {
@@ -380,6 +399,7 @@ export const economyMethods = {
     pl.basketRatio = ratio;
     pl.shortTurns = pl.shortTurns || {};
     for (const b of BASKET) pl.shortTurns[b.good] = total[b.good] && ratio[b.good] < 0.7 ? (pl.shortTurns[b.good] || 0) + 1 : 0;
+    this.govTick(pid);
     return used;
   },
   // does this city produce good k itself: from its worked tiles, or with staff in the workshop that makes it
@@ -406,7 +426,8 @@ export const economyMethods = {
     const conn = this.connectedCities(pid);
     for (const [prod, R] of Object.entries(RECIPES)) {
       const cs = this.cities.filter(c => c.owner === pid && conn.has(c.id) && c.buildings.includes(R.building));
-      const n = this.jobsOn?.() ? cs.reduce((a, c) => a + (c.jobs?.staff?.[R.building] || 0), 0) : cs.length * R.rate; // jobs: one conversion per worker
+      let n = this.jobsOn?.() ? cs.reduce((a, c) => a + (c.jobs?.staff?.[R.building] || 0), 0) : cs.length * R.rate;
+      if (this.govIs?.(pid, 'council')) n += Math.floor(n / 3); // a merchant council's workshops make 1 extra per 3 staff // jobs: one conversion per worker
       if (n) out[prod] = n;
     }
     return out;

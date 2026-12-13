@@ -1,6 +1,8 @@
 // Computer opponents. Greedy heuristics, fast enough for 8 tribes on huge maps.
 import { UNITS, TECHS, IMPROVEMENTS, BUILDINGS, WONDERS, KIN_DIST, TERRAIN, SPECIALTY, impYield, INPUT_GOODS, RECIPES, GROUPS, GOOD_DOUBLER, feedsGrowth } from './data.js';
 import { SLOTS } from './jobs.js';
+import { CLASSES, GOVERNMENTS, GOV_FALL } from './classes.js';
+import { UPKEEP_PER_COST } from './buildings.js';
 import { REVOLT_AT } from './game.js';
 import { SUBSIDIES, GRAND } from './data.js';
 
@@ -728,17 +730,60 @@ function jobsBuildValue(g, c, b) {
 
 // Jobs economy: idle a building that isn't earning its upkeep while the treasury runs a deficit,
 // and wake idle ones once there is gold to spare. One change a turn either way.
+// an unstaffed workshop still earns its keep if the realm has its inputs and wants what it makes:
+// the governor staffs it once a citizen is free, and idling it would cut the chain for good
+function slotWanted(g, c, b) {
+  const S = SLOTS[b], R = S?.makes && RECIPES[S.makes];
+  if (!R) return false;
+  const pid = c.owner, st = g.stock(pid);
+  if (!Object.entries(R.inputs).every(([k, q]) => (st[k] || 0) >= q)) return false;
+  return (g.players[pid].basketRatio?.[S.makes] ?? 1) < 1 || g.deficit(pid, S.makes) > 0;
+}
 function builtValue(g, c, b) {
   const B = BUILDINGS[b], S = SLOTS[b];
-  if (S) return g.staffOf(c, b) ? 2 : 0;
+  if (S) return g.staffOf(c, b) ? 2 : slotWanted(g, c, b) ? 1.5 : 0;
   if (B.calm) return g.unrest(c).net > -B.calm - 1 ? 3 : 0.3; // still holding the peace?
   if (b === 'walls' || b === 'watchtower') return g.warsOf(c.owner).length || enemiesNear(g, c.owner, c.idx, 4) ? 3 : 0.6;
   return 1.5;
 }
+// Government: every so often, weigh how well each regime's weights would match how each class is
+// served now (plus its perk), and reform when another is clearly better. The current regime's base
+// is already served first, which gives it some inertia.
+function chooseGov(g, pid) {
+  const since = g.players[pid].govSince;
+  if (!g.jobsOn() || (since != null && g.turn - since < 20) || g.turn % 5) return;
+  const cities = g.cities.filter(c => c.owner === pid && c.classFill);
+  if (!cities.length) return;
+  const units = g.units.filter(u => u.owner === pid).length;
+  const score = k => {
+    const G = GOVERNMENTS[k];
+    let s = 0;
+    for (const c of cities) {
+      const C = g.classesOf(c);
+      let a = 0, b = 0;
+      for (const cls of CLASSES) { const F = c.classFill[cls], wt = (C[cls] || 0) * G.w[cls]; if (!F || !wt) continue; a += wt * ((F.comfort ?? 1) + (F.luxury ?? 0)); b += wt; }
+      s += b ? a / b : 0;
+    }
+    s /= cities.length;
+    if (k === 'council' && g.routesOf(pid).length) s += 0.15;
+    if (k === 'chiefdom' && units > cities.length) s += 0.15;
+    if (k === 'assembly') s += 0.1;
+    return s;
+  };
+  const cur = g.govOf(pid), now = score(cur);
+  // elites shut out of power plot a coup: don't hand power away from them if they would
+  const M = g.classMood(pid);
+  const eliteMood = k => M.elites.mood + (k === 'assembly' ? 1 : 0) - (cur === 'assembly' ? 1 : 0);
+  const safe = k => k === 'chiefdom' || !M.elites.n || eliteMood(k) < GOV_FALL.mood - 0.25;
+  const best = Object.keys(GOVERNMENTS).filter(k => k !== cur && safe(k) && g.canReform(pid, k).ok).map(k => [k, score(k)]).sort((a, b) => b[1] - a[1])[0];
+  if (best && best[1] - now >= 0.3) g.reform(pid, best[0]);
+}
+
 function manageBuildings(g, pid, reserve) {
   const pl = g.players[pid], net = g.income(pid);
   const cities = g.cities.filter(c => c.owner === pid);
-  if (net < 0 && pl.gold < reserve * 2) {
+  // idle only when the treasury would fall below the reserve within about 10 turns
+  if (net < 0 && pl.gold + net * 10 < reserve) {
     let worst = null, wv = Infinity;
     for (const c of cities) for (const b of c.buildings) {
       if (BUILDINGS[b].calm) continue; // calm is cheap next to the revolts its loss can start
@@ -752,15 +797,18 @@ function manageBuildings(g, pid, reserve) {
   for (const c of cities) for (const b in c.idleB || {}) {
     if (BUILDINGS[b].calm && g.unrest(c).net > -2 && g.canWake(c, b).ok) { g.wakeBuilding(c, b); return; }
   }
-  if (net <= 1 || pl.gold < reserve * 3) return;
+  if (pl.gold < reserve) return;
   let best = null, bv = 0;
   for (const c of cities) for (const b in c.idleB || {}) {
     const B = BUILDINGS[b];
     const spare = g.laborers(c) + g.jobs(c).tiles.filter(t => !g.tiles[t].imp).length;
-    const v = SLOTS[b] ? (spare > 0 ? 2 : 0)
+    const v = SLOTS[b] ? (spare > 0 || slotWanted(g, c, b) ? 2 : 0)
       : B.calm ? (g.unrest(c).net > -2 ? 3 : 0)
       : builtValue(g, c, b) - 0.5;
-    if (v > bv && g.canWake(c, b).ok) { bv = v; best = [c, b]; }
+    // a valuable building wakes while the realm can carry its upkeep; anything else only when rich
+    const add = B.cost * UPKEEP_PER_COST / 2;
+    const ok = v >= 2 ? net - add >= -2 : pl.gold >= 2 * reserve && net - add >= -1;
+    if (ok && v > bv && g.canWake(c, b).ok) { bv = v; best = [c, b]; }
   }
   if (best && bv >= 1) g.wakeBuilding(best[0], best[1]);
 }
@@ -768,7 +816,7 @@ function manageBuildings(g, pid, reserve) {
 function spend(g, pid, prof) {
   const pl = g.players[pid];
   researchAct(g, pid);
-  if (g.jobsOn()) setFoci(g, pid, prof);
+  if (g.jobsOn()) { setFoci(g, pid, prof); chooseGov(g, pid); }
   // hurry policy: spend gold on labor only above a reserve (upkeep, subsidies, emergencies),
   // or when a city is threatened
   const nC = g.cities.filter(c => c.owner === pid).length;

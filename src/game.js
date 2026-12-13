@@ -12,6 +12,7 @@ import { tradeMethods } from './trade.js';
 import { vassalMethods } from './vassals.js';
 import { upkeepMethods } from './upkeep.js';
 import { buildingMethods } from './buildings.js';
+import { classMethods, GOVERNMENTS } from './classes.js';
 import { projectMethods } from './projects.js';
 import { subjectMethods } from './subjects.js';
 import { jobsMethods, SLOTS } from './jobs.js';
@@ -408,6 +409,7 @@ export class Game {
     // jobs economy: labor comes from the worked tiles' yields, plus 1 for each idle citizen
     let r = 2 + (this.jobsOn() ? this.laborers(city) + this.tileLabor(city) : city.level) + (city.capital ? 1 : 0);
     if (city.buildings.includes(SPECIALTY[city.specialty].building)) r += 1;
+    if (this.govIs?.(city.owner, 'assembly')) r = Math.ceil(r * 1.1);
     if (city.hunger > 0.3) r = Math.ceil(r / 2);
     const lost = this.unrestLoss?.(city) || 0;
     if (lost) r = Math.max(1, Math.round(r * (1 - lost)));
@@ -515,6 +517,8 @@ export class Game {
         if (lost) pressure.push([`Lost ${name} they were used to`, lost]);
       }
       // goods the city makes and wants, taken elsewhere while it goes short
+      if (pl.disorder > 0) pressure.push(['Change of government', 2]);
+      if (this.govIs(pid, 'assembly') && (this.classesOf(city).elites || 0) >= 1) pressure.push(['Elites resent the assembly', 1]);
       const ex = city.extracted || [];
       if (ex.length) pressure.push([`Their own ${ex.map(k => STRATEGIC[k].name.toLowerCase()).join(', ')} sent elsewhere`, Math.min(2, ex.length)]);
     } else if (city.level >= 6 && !(city.lux?.length)) pressure.push(['Wants luxuries', 1]);
@@ -2014,4 +2018,4 @@ export class Game {
   }
 }
 
-Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, buildingMethods, projectMethods, subjectMethods, jobsMethods);
+Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, buildingMethods, classMethods, projectMethods, subjectMethods, jobsMethods);

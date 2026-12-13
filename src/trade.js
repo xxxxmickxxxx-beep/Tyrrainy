@@ -19,8 +19,8 @@ export const tradeMethods = {
   routesOf(pid) { return (this.routes || []).filter(r => r.a === pid || r.b === pid); },
   routeBetween(a, b) { return (this.routes || []).find(r => (r.a === a && r.b === b) || (r.a === b && r.b === a)) || null; },
   // jobs economy: routes carry more and a realm can hold more of them, since cities consume goods
-  routeCap() { return this.jobsOn?.() ? ROUTE_CAP_JOBS : ROUTE_CAP; },
-  routeLimit(pid) { return 1 + Math.floor(this.cities.filter(c => c.owner === pid).length / (this.jobsOn?.() ? 3 : 4)) + (this.hasGrand?.(pid, 'royalroad') ? 1 : 0); },
+  routeCap(pid) { return this.jobsOn?.() ? ROUTE_CAP_JOBS + (pid != null && this.govIs(pid, 'council') ? 2 : 0) : ROUTE_CAP; },
+  routeLimit(pid) { return 1 + Math.floor(this.cities.filter(c => c.owner === pid).length / (this.jobsOn?.() ? 3 : 4)) + (this.hasGrand?.(pid, 'royalroad') ? 1 : 0) + (this.govIs?.(pid, 'council') ? 1 : 0); },
   transitClosed(c, p) { return !!this.players[c]?.closedTransit?.[p]; },
   setTransit(c, p, closed) {
     const pl = this.players[c];
@@ -148,7 +148,7 @@ export const tradeMethods = {
         this.players[pid].gold = Math.max(0, this.players[pid].gold - up); r.last.gold[pid] -= up;
       }
       for (const [from, to, rec] of [[r.a, r.b, r.last.ab], [r.b, r.a, r.last.ba]]) {
-        let cap = this.routeCap();
+        let cap = Math.max(this.routeCap(r.a), this.routeCap(r.b));
         const goods = GOOD_KEYS.slice().sort((x, y) => this.deficit(to, y) - this.deficit(to, x));
         for (const k of goods) {
           if (cap <= 0) break;

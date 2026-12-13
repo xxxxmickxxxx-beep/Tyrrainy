@@ -389,16 +389,15 @@ const RECIPES = {
 // Raw inputs: goods only worth keeping to feed a workshop. Goods used for themselves (cloth,
 // stone) are not, even where a jobs-economy workshop also takes them.
 const INPUT_GOODS = new Set(Object.values(RECIPES).filter(r => !r.jobs).flatMap(r => Object.keys(r.inputs)));
-// What a city consumes each turn under the jobs economy (one class for now): once a city
-// reaches `from`, each citizen uses `per` of the good a turn. Comforts unmet press on a city;
-// luxuries met calm it. Food, the need, is handled by growth.
+// The goods cities consume under the jobs economy, by tier. Who wants how much is per class:
+// see CLASS_BASKET in classes.js. `from` is the city level at which the good is first wanted.
 const BASKET = [
-  { good: 'tools', tier: 'comfort', from: 3, per: 1 / 8 },
-  { good: 'cloth', tier: 'comfort', from: 4, per: 1 / 10 },
-  { good: 'spice', tier: 'luxury', from: 6, per: 1 / 12 },
-  { good: 'finery', tier: 'luxury', from: 6, per: 1 / 12 },
+  { good: 'tools', tier: 'comfort', from: 1 },
+  { good: 'cloth', tier: 'comfort', from: 1 },
+  { good: 'bronze', tier: 'comfort', from: 3 },
+  { good: 'spice', tier: 'luxury', from: 1 },
+  { good: 'finery', tier: 'luxury', from: 1 },
 ];
-function basketWant(level, b) { return level >= b.from ? level * b.per : 0; }
 // improvement -> good it yields: fixed, or chosen by the tile's resource
 const IMP_YIELD = {
   mine: { byRes: { copper: 'copper', tin: 'tin', iron: 'ironore' } }, bogpit: { good: 'ironore', res: 'iron' }, pasture: { byRes: { horses: 'horses', sheep: 'wool' } },
@@ -569,6 +568,147 @@ const TRIBE_PALETTE = [
 ];
 const PLAYER_COLORS = TRIBE_PALETTE.map(p => p[0]);
 
+
+// ---- src/classes.js ----
+// Social classes and governments (jobs economy only). Mixed into Game.prototype.
+//  - Every city's citizens fall into three classes, read from their jobs: commoners work tiles,
+//    artisans staff city buildings, elites hold a few seats (1 per 5 citizens, +1 in a capital of 3+).
+//    The mix follows jobs with a lag (a third of a citizen a turn), so shuffling jobs can't game politics.
+//  - Each class wants its own comforts and luxuries (CLASS_BASKET). A city's comfort and luxury fill
+//    is the classes' fill averaged by head count and by the weight the government gives each class.
+//  - The government serves its supporting class first when goods run short, counts that class's mood
+//    for more, and gives a perk. When its supporters stay unhappy it falls to the class with the most
+//    weight (head count times discontent), after a few turns of disorder. Elites shut out of power plot.
+const CLASSES = ['commoners', 'artisans', 'elites'];
+const CLASS_NAME = { commoners: 'Commoners', artisans: 'Artisans', elites: 'Elites' };
+// per head of the class, per turn, once the city reaches `from`
+const CLASS_BASKET = {
+  commoners: [
+    { good: 'cloth', tier: 'comfort', from: 3, per: 1 / 8 },
+    { good: 'spice', tier: 'luxury', from: 5, per: 1 / 12 },
+  ],
+  artisans: [
+    { good: 'tools', tier: 'comfort', from: 1, per: 1 / 4 },
+    { good: 'finery', tier: 'luxury', from: 1, per: 1 / 8 },
+  ],
+  elites: [
+    { good: 'cloth', tier: 'comfort', from: 1, per: 1 / 2 },
+    { good: 'bronze', tier: 'comfort', from: 1, per: 1 / 2 },
+    { good: 'spice', tier: 'luxury', from: 1, per: 1 / 2 },
+    { good: 'finery', tier: 'luxury', from: 1, per: 1 / 2 },
+  ],
+};
+const GOVERNMENTS = {
+  chiefdom: { name: 'Chiefdom', base: 'elites', w: { commoners: 0.5, artisans: 1, elites: 2 },
+    perk: 'Each city feeds two soldiers from its own fields instead of one.' },
+  council: { name: 'Merchant council', base: 'artisans', w: { commoners: 1, artisans: 2, elites: 1 },
+    perk: '+1 trade route, routes carry 8 goods each way, and every 3 workshop staff make 1 extra.' },
+  assembly: { name: 'Assembly', base: 'commoners', w: { commoners: 2, artisans: 1, elites: 1 },
+    perk: '+1 growth cap and +10% labor in every city; elites resent it (+1 unrest where they sit).' },
+};
+const GOV_FALL = { mood: 2.5, turns: 8, coupTurns: 10, disorder: 3, cooldown: 20 };
+const LAG = 1 / 3;
+
+const classMethods = {
+  govOf(pid) { return this.players[pid]?.gov || 'chiefdom'; },
+  govIs(pid, k) { return this.jobsOn() && this.govOf(pid) === k; },
+  // where the jobs say each class should stand now
+  classTarget(c) {
+    const j = this.jobs(c);
+    const art = Math.min(c.level, Object.values(j.staff || {}).reduce((a, n) => a + n, 0));
+    const eli = Math.max(0, Math.min(c.level - art, Math.floor(c.level / 5) + (c.capital && c.level >= 3 ? 1 : 0)));
+    return { commoners: c.level - art - eli, artisans: art, elites: eli };
+  },
+  // before a city's first tick, guess from its size alone (reading its jobs here could loop back
+  // into the governor, which asks what cities want)
+  classesOf(c) {
+    if (!c.classes) {
+      const eli = Math.max(0, Math.min(c.level, Math.floor(c.level / 5) + (c.capital && c.level >= 3 ? 1 : 0)));
+      c.classes = { commoners: c.level - eli, artisans: 0, elites: eli };
+    }
+    return c.classes;
+  },
+  // once a turn: artisans and elites drift toward their targets; commoners are whoever is left
+  classTick(c) {
+    const T = this.classTarget(c), C = this.classesOf(c);
+    for (const k of ['artisans', 'elites']) {
+      const d = T[k] - C[k];
+      C[k] = Math.abs(d) <= LAG ? T[k] : C[k] + Math.sign(d) * LAG;
+    }
+    const over = C.artisans + C.elites - c.level;
+    if (over > 0) { const a = Math.min(C.artisans, over); C.artisans -= a; C.elites = Math.max(0, C.elites - (over - a)); }
+    C.commoners = Math.max(0, c.level - C.artisans - C.elites);
+  },
+  // goods each class of this city wants this turn: { class: { good: n } }
+  classWants(c) {
+    const C = this.classesOf(c), out = {};
+    for (const k of CLASSES) {
+      const w = {};
+      if (C[k] > 0) for (const b of CLASS_BASKET[k]) if (c.level >= b.from) w[b.good] = (w[b.good] || 0) + C[k] * b.per;
+      out[k] = w;
+    }
+    return out;
+  },
+  // discontent of one class in a city: short comforts push it up, luxuries pull it down, unrest adds
+  classDiscontent(c, k) {
+    const F = c.classFill?.[k];
+    if (!F) return 0;
+    return 2 * (1 - (F.comfort ?? 1)) - 2 * (F.luxury ?? 0) + 0.5 * Math.min(6, c.unrest || 0) + (k === 'elites' && this.govIs(c.owner, 'assembly') ? 1 : 0);
+  },
+  // realm-wide mood of each class: head-weighted discontent, and head counts
+  classMood(pid) {
+    const out = {};
+    for (const k of CLASSES) out[k] = { n: 0, mood: 0 };
+    for (const c of this.cities) if (c.owner === pid) {
+      const C = this.classesOf(c);
+      for (const k of CLASSES) if (C[k] > 0) { out[k].n += C[k]; out[k].mood += C[k] * this.classDiscontent(c, k); }
+    }
+    for (const k of CLASSES) out[k].mood = out[k].n ? out[k].mood / out[k].n : 0;
+    return out;
+  },
+  // once a turn after baskets: governments fall when their base stays unhappy; elites shut out plot
+  govTick(pid) {
+    if (!this.jobsOn()) return;
+    const pl = this.players[pid];
+    if (!pl.gov) pl.gov = 'chiefdom';
+    if (pl.disorder > 0) pl.disorder--;
+    // a new regime gets a grace period: no grievance builds up until it ends
+    if (pl.govSince != null && this.turn - pl.govSince < GOV_FALL.cooldown) { pl.govUnhappy = 0; pl.elitePlot = 0; return; }
+    const M = this.classMood(pid), base = GOVERNMENTS[pl.gov].base;
+    pl.govUnhappy = M[base].n && M[base].mood >= GOV_FALL.mood ? (pl.govUnhappy || 0) + 1 : 0;
+    pl.elitePlot = base !== 'elites' && M.elites.n >= 1 && M.elites.mood >= GOV_FALL.mood ? (pl.elitePlot || 0) + 1 : 0;
+    let next = null, why = '';
+    if (pl.govUnhappy >= GOV_FALL.turns) {
+      const pick = CLASSES.filter(k => k !== base && M[k].n).map(k => [k, M[k].n * Math.max(0.1, M[k].mood)]).sort((a, b) => b[1] - a[1])[0];
+      if (pick) { next = Object.keys(GOVERNMENTS).find(g => GOVERNMENTS[g].base === pick[0]); why = `its ${CLASS_NAME[base].toLowerCase()} lost faith in it`; }
+    } else if (pl.elitePlot >= GOV_FALL.coupTurns) { next = 'chiefdom'; why = 'the elites seized power'; }
+    if (next) this.changeGov(pid, next, why);
+  },
+  changeGov(pid, k, why) {
+    const pl = this.players[pid], old = this.govOf(pid);
+    pl.gov = k; pl.govSince = this.turn; pl.disorder = GOV_FALL.disorder; pl.govUnhappy = 0; pl.elitePlot = 0;
+    pl.govChanges = (pl.govChanges || 0) + 1;
+    this.addLog(`${pl.name}: the ${GOVERNMENTS[old].name.toLowerCase()} falls${why ? ', as ' + why : ''}. A ${GOVERNMENTS[k].name.toLowerCase()} takes its place.`, pid);
+  },
+  // deliberate reform: a few turns of disorder, and not again for a while
+  canReform(pid, k) {
+    if (!this.jobsOn()) return { ok: false, why: 'Only with the citizens-and-jobs economy' };
+    if (!GOVERNMENTS[k] || k === this.govOf(pid)) return { ok: false, why: 'Already your government' };
+    if (pid !== this.current) return { ok: false, why: 'Not your turn' };
+    const since = this.players[pid].govSince;
+    if (since != null && this.turn - since < GOV_FALL.cooldown) return { ok: false, why: `Too soon after the last change (turn ${since + GOV_FALL.cooldown})` };
+    return { ok: true };
+  },
+  reform(pid, k) {
+    const chk = this.canReform(pid, k);
+    if (!chk.ok) return chk;
+    const pl = this.players[pid], old = this.govOf(pid);
+    pl.gov = k; pl.govSince = this.turn; pl.disorder = GOV_FALL.disorder; pl.govUnhappy = 0; pl.elitePlot = 0;
+    pl.govChanges = (pl.govChanges || 0) + 1;
+    this.addLog(`${pl.name} reforms its ${GOVERNMENTS[old].name.toLowerCase()} into a ${GOVERNMENTS[k].name.toLowerCase()}.`, pid);
+    return { ok: true };
+  },
+};
 
 // ---- src/culture.js ----
 // Peoples (cultures), kept separate from polities (tribes), plus colour identity.
@@ -1265,6 +1405,7 @@ const diplomacyMethods = {
 
 
 
+
 const CITY_GOOD_CAP = 2; // per good per city, before its specialty building doubles it
 const SUPPLY_PER = 4;
 const USED_TO_TURNS = 20; // how long cities take to get used to more, or less, of their goods // each 4 units needing a good consume 1 of it per turn
@@ -1511,7 +1652,7 @@ const economyMethods = {
     let n = 0;
     for (const u of this.units) if (u.owner === pid && !UNITS[u.type].traits?.includes('settler')) n++;
     // each city feeds one soldier from its own fields: only the rest draw on the stockpile
-    const free = this.cities.filter(c => c.owner === pid).length;
+    const free = this.cities.filter(c => c.owner === pid).length * (this.govIs(pid, 'chiefdom') ? 2 : 1);
     return Math.ceil(Math.max(0, n - free) / 2);
   },
   // How many more units the realm's food can carry: twice the spare food a turn (stockpile
@@ -1582,12 +1723,13 @@ const economyMethods = {
     }
     return used;
   },
-  // ---- baskets (jobs economy): each connected city wants goods by its size (BASKET). Each
-  // good is shared out in proportion to what cities want; c.basket records the fill of each
-  // tier (0..1, or null if the city wants nothing of that tier yet).
+  // ---- baskets (jobs economy): each class of each connected city wants goods (CLASS_BASKET).
+  // The government's base class is served first; the rest share what is left in proportion to
+  // their wants. c.basket records each tier's fill for the city (0..1, null if nothing wanted),
+  // averaged over classes by head count and government weight; c.classFill has each class's.
   basketOf(c) {
     const want = {};
-    for (const b of BASKET) { const n = basketWant(c.level, b); if (n) want[b.good] = n; }
+    for (const w of Object.values(this.classWants(c))) for (const [k, n] of Object.entries(w)) want[k] = (want[k] || 0) + n;
     return want;
   },
   // the goods of a tier a city lacks (comfort) or gets (luxury), for the unrest breakdown
@@ -1600,26 +1742,43 @@ const economyMethods = {
     const st = this.stock(pid), pl = this.players[pid];
     const conn = this.connectedCities(pid);
     const mine = this.cities.filter(c => c.owner === pid);
-    const total = {}, used = {}, ratio = {};
+    const gov = GOVERNMENTS[this.govOf(pid)], base = gov.base;
+    for (const c of mine) this.classTick(c);
+    const wants = new Map(mine.map(c => [c, this.classWants(c)]));
+    const total = {}, first = {}, used = {}, ratio = {}, rFirst = {}, rRest = {};
     pl.basketCarry = pl.basketCarry || {};
-    for (const c of mine) if (conn.has(c.id)) for (const [k, n] of Object.entries(this.basketOf(c))) total[k] = (total[k] || 0) + n;
+    for (const c of mine) if (conn.has(c.id)) for (const [cls, w] of Object.entries(wants.get(c))) for (const [k, n] of Object.entries(w)) {
+      total[k] = (total[k] || 0) + n;
+      if (cls === base) first[k] = (first[k] || 0) + n;
+    }
     for (const [k, w] of Object.entries(total)) {
       // wants are fractional: the remainder carries to next turn while the realm keeps up
       const due = w + (pl.basketCarry[k] || 0), whole = Math.floor(due + 1e-9);
-      if (st[k] >= whole) { st[k] -= whole; pl.basketCarry[k] = due - whole; ratio[k] = 1; if (whole) used[k] = whole; }
-      else { const n = st[k]; st[k] = 0; pl.basketCarry[k] = 0; ratio[k] = n / due; if (n) used[k] = n; }
+      if (st[k] >= whole) { st[k] -= whole; pl.basketCarry[k] = due - whole; ratio[k] = rFirst[k] = rRest[k] = 1; if (whole) used[k] = whole; continue; }
+      const n = st[k]; st[k] = 0; pl.basketCarry[k] = 0; ratio[k] = n / due; if (n) used[k] = n;
+      // short: the government's base takes its share first
+      const f = first[k] || 0, toFirst = Math.min(n, f);
+      rFirst[k] = f ? toFirst / f : 1;
+      rRest[k] = w - f > 1e-9 ? (n - toFirst) / (w - f) : 1;
     }
     for (const k of Object.keys(pl.basketCarry)) if (!total[k]) delete pl.basketCarry[k];
     for (const c of mine) {
-      const want = this.basketOf(c), got = {};
+      const W = wants.get(c), C = this.classesOf(c), want = {}, got = {};
       const fill = { comfort: [0, 0], luxury: [0, 0] };
-      for (const b of BASKET) {
-        const w = want[b.good] || 0;
-        if (!w) continue;
-        const g = conn.has(c.id) ? w * ratio[b.good] : 0;
-        got[b.good] = g;
-        if (g > 0) this.markUsed(c, b.good);
-        fill[b.tier][0] += g; fill[b.tier][1] += w;
+      c.classFill = {};
+      for (const cls of CLASSES) {
+        const r = cls === base ? rFirst : rRest, F = { comfort: [0, 0], luxury: [0, 0] };
+        for (const [k, w] of Object.entries(W[cls])) {
+          const g = conn.has(c.id) ? w * r[k] : 0;
+          want[k] = (want[k] || 0) + w; got[k] = (got[k] || 0) + g;
+          if (g > 0) this.markUsed(c, k);
+          const t = BASKET.find(b => b.good === k).tier;
+          F[t][0] += g; F[t][1] += w;
+        }
+        const cf = { comfort: F.comfort[1] ? F.comfort[0] / F.comfort[1] : null, luxury: F.luxury[1] ? F.luxury[0] / F.luxury[1] : null };
+        c.classFill[cls] = cf;
+        const wt = (C[cls] || 0) * gov.w[cls];
+        for (const t of ['comfort', 'luxury']) if (cf[t] != null && wt > 0) { fill[t][0] += wt * cf[t]; fill[t][1] += wt; }
       }
       c.lux = [];
       c.basket = {
@@ -1642,6 +1801,7 @@ const economyMethods = {
     pl.basketRatio = ratio;
     pl.shortTurns = pl.shortTurns || {};
     for (const b of BASKET) pl.shortTurns[b.good] = total[b.good] && ratio[b.good] < 0.7 ? (pl.shortTurns[b.good] || 0) + 1 : 0;
+    this.govTick(pid);
     return used;
   },
   // does this city produce good k itself: from its worked tiles, or with staff in the workshop that makes it
@@ -1668,7 +1828,8 @@ const economyMethods = {
     const conn = this.connectedCities(pid);
     for (const [prod, R] of Object.entries(RECIPES)) {
       const cs = this.cities.filter(c => c.owner === pid && conn.has(c.id) && c.buildings.includes(R.building));
-      const n = this.jobsOn?.() ? cs.reduce((a, c) => a + (c.jobs?.staff?.[R.building] || 0), 0) : cs.length * R.rate; // jobs: one conversion per worker
+      let n = this.jobsOn?.() ? cs.reduce((a, c) => a + (c.jobs?.staff?.[R.building] || 0), 0) : cs.length * R.rate;
+      if (this.govIs?.(pid, 'council')) n += Math.floor(n / 3); // a merchant council's workshops make 1 extra per 3 staff // jobs: one conversion per worker
       if (n) out[prod] = n;
     }
     return out;
@@ -1738,8 +1899,8 @@ const tradeMethods = {
   routesOf(pid) { return (this.routes || []).filter(r => r.a === pid || r.b === pid); },
   routeBetween(a, b) { return (this.routes || []).find(r => (r.a === a && r.b === b) || (r.a === b && r.b === a)) || null; },
   // jobs economy: routes carry more and a realm can hold more of them, since cities consume goods
-  routeCap() { return this.jobsOn?.() ? ROUTE_CAP_JOBS : ROUTE_CAP; },
-  routeLimit(pid) { return 1 + Math.floor(this.cities.filter(c => c.owner === pid).length / (this.jobsOn?.() ? 3 : 4)) + (this.hasGrand?.(pid, 'royalroad') ? 1 : 0); },
+  routeCap(pid) { return this.jobsOn?.() ? ROUTE_CAP_JOBS + (pid != null && this.govIs(pid, 'council') ? 2 : 0) : ROUTE_CAP; },
+  routeLimit(pid) { return 1 + Math.floor(this.cities.filter(c => c.owner === pid).length / (this.jobsOn?.() ? 3 : 4)) + (this.hasGrand?.(pid, 'royalroad') ? 1 : 0) + (this.govIs?.(pid, 'council') ? 1 : 0); },
   transitClosed(c, p) { return !!this.players[c]?.closedTransit?.[p]; },
   setTransit(c, p, closed) {
     const pl = this.players[c];
@@ -1867,7 +2028,7 @@ const tradeMethods = {
         this.players[pid].gold = Math.max(0, this.players[pid].gold - up); r.last.gold[pid] -= up;
       }
       for (const [from, to, rec] of [[r.a, r.b, r.last.ab], [r.b, r.a, r.last.ba]]) {
-        let cap = this.routeCap();
+        let cap = Math.max(this.routeCap(r.a), this.routeCap(r.b));
         const goods = GOOD_KEYS.slice().sort((x, y) => this.deficit(to, y) - this.deficit(to, x));
         for (const k of goods) {
           if (cap <= 0) break;
@@ -2742,7 +2903,7 @@ const jobsMethods = {
     const fill = (t) => B[t] ?? 1;
     return 1 - GROWTH_CAP.needs + GROWTH_CAP.needs * (fill('comfort') + fill('luxury')) / 2;
   },
-  growthCap(c) { return Math.max(1, Math.round(c.level * this.growthFactor(c))); },
+  growthCap(c) { return Math.max(1, Math.round(c.level * this.growthFactor(c))) + (this.govIs(c.owner, 'assembly') ? 1 : 0); },
   growthNeed(c) { return Math.round(1 + c.level + 0.75 * c.level * c.level); },
   // ---- what a worked tile yields: { food, prod, good, n }. A bare tile gives its terrain's
   // small yield; an improvement keeps the tile's labor and adds food or a good. A food
@@ -3222,6 +3383,7 @@ const buildingMethods = {
 
 
 
+
 const INTEGRATION_TURNS = 10;
 const REVOLT_AT = 12;
 const KNOWLEDGE_PRICE = 2.2;
@@ -3613,6 +3775,7 @@ class Game {
     // jobs economy: labor comes from the worked tiles' yields, plus 1 for each idle citizen
     let r = 2 + (this.jobsOn() ? this.laborers(city) + this.tileLabor(city) : city.level) + (city.capital ? 1 : 0);
     if (city.buildings.includes(SPECIALTY[city.specialty].building)) r += 1;
+    if (this.govIs?.(city.owner, 'assembly')) r = Math.ceil(r * 1.1);
     if (city.hunger > 0.3) r = Math.ceil(r / 2);
     const lost = this.unrestLoss?.(city) || 0;
     if (lost) r = Math.max(1, Math.round(r * (1 - lost)));
@@ -3720,6 +3883,8 @@ class Game {
         if (lost) pressure.push([`Lost ${name} they were used to`, lost]);
       }
       // goods the city makes and wants, taken elsewhere while it goes short
+      if (pl.disorder > 0) pressure.push(['Change of government', 2]);
+      if (this.govIs(pid, 'assembly') && (this.classesOf(city).elites || 0) >= 1) pressure.push(['Elites resent the assembly', 1]);
       const ex = city.extracted || [];
       if (ex.length) pressure.push([`Their own ${ex.map(k => STRATEGIC[k].name.toLowerCase()).join(', ')} sent elsewhere`, Math.min(2, ex.length)]);
     } else if (city.level >= 6 && !(city.lux?.length)) pressure.push(['Wants luxuries', 1]);
@@ -5219,10 +5384,12 @@ class Game {
   }
 }
 
-Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, buildingMethods, projectMethods, subjectMethods, jobsMethods);
+Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, buildingMethods, classMethods, projectMethods, subjectMethods, jobsMethods);
 
 // ---- src/ai.js ----
 // Computer opponents. Greedy heuristics, fast enough for 8 tribes on huge maps.
+
+
 
 
 
@@ -5952,17 +6119,60 @@ function jobsBuildValue(g, c, b) {
 
 // Jobs economy: idle a building that isn't earning its upkeep while the treasury runs a deficit,
 // and wake idle ones once there is gold to spare. One change a turn either way.
+// an unstaffed workshop still earns its keep if the realm has its inputs and wants what it makes:
+// the governor staffs it once a citizen is free, and idling it would cut the chain for good
+function slotWanted(g, c, b) {
+  const S = SLOTS[b], R = S?.makes && RECIPES[S.makes];
+  if (!R) return false;
+  const pid = c.owner, st = g.stock(pid);
+  if (!Object.entries(R.inputs).every(([k, q]) => (st[k] || 0) >= q)) return false;
+  return (g.players[pid].basketRatio?.[S.makes] ?? 1) < 1 || g.deficit(pid, S.makes) > 0;
+}
 function builtValue(g, c, b) {
   const B = BUILDINGS[b], S = SLOTS[b];
-  if (S) return g.staffOf(c, b) ? 2 : 0;
+  if (S) return g.staffOf(c, b) ? 2 : slotWanted(g, c, b) ? 1.5 : 0;
   if (B.calm) return g.unrest(c).net > -B.calm - 1 ? 3 : 0.3; // still holding the peace?
   if (b === 'walls' || b === 'watchtower') return g.warsOf(c.owner).length || enemiesNear(g, c.owner, c.idx, 4) ? 3 : 0.6;
   return 1.5;
 }
+// Government: every so often, weigh how well each regime's weights would match how each class is
+// served now (plus its perk), and reform when another is clearly better. The current regime's base
+// is already served first, which gives it some inertia.
+function chooseGov(g, pid) {
+  const since = g.players[pid].govSince;
+  if (!g.jobsOn() || (since != null && g.turn - since < 20) || g.turn % 5) return;
+  const cities = g.cities.filter(c => c.owner === pid && c.classFill);
+  if (!cities.length) return;
+  const units = g.units.filter(u => u.owner === pid).length;
+  const score = k => {
+    const G = GOVERNMENTS[k];
+    let s = 0;
+    for (const c of cities) {
+      const C = g.classesOf(c);
+      let a = 0, b = 0;
+      for (const cls of CLASSES) { const F = c.classFill[cls], wt = (C[cls] || 0) * G.w[cls]; if (!F || !wt) continue; a += wt * ((F.comfort ?? 1) + (F.luxury ?? 0)); b += wt; }
+      s += b ? a / b : 0;
+    }
+    s /= cities.length;
+    if (k === 'council' && g.routesOf(pid).length) s += 0.15;
+    if (k === 'chiefdom' && units > cities.length) s += 0.15;
+    if (k === 'assembly') s += 0.1;
+    return s;
+  };
+  const cur = g.govOf(pid), now = score(cur);
+  // elites shut out of power plot a coup: don't hand power away from them if they would
+  const M = g.classMood(pid);
+  const eliteMood = k => M.elites.mood + (k === 'assembly' ? 1 : 0) - (cur === 'assembly' ? 1 : 0);
+  const safe = k => k === 'chiefdom' || !M.elites.n || eliteMood(k) < GOV_FALL.mood - 0.25;
+  const best = Object.keys(GOVERNMENTS).filter(k => k !== cur && safe(k) && g.canReform(pid, k).ok).map(k => [k, score(k)]).sort((a, b) => b[1] - a[1])[0];
+  if (best && best[1] - now >= 0.3) g.reform(pid, best[0]);
+}
+
 function manageBuildings(g, pid, reserve) {
   const pl = g.players[pid], net = g.income(pid);
   const cities = g.cities.filter(c => c.owner === pid);
-  if (net < 0 && pl.gold < reserve * 2) {
+  // idle only when the treasury would fall below the reserve within about 10 turns
+  if (net < 0 && pl.gold + net * 10 < reserve) {
     let worst = null, wv = Infinity;
     for (const c of cities) for (const b of c.buildings) {
       if (BUILDINGS[b].calm) continue; // calm is cheap next to the revolts its loss can start
@@ -5976,15 +6186,18 @@ function manageBuildings(g, pid, reserve) {
   for (const c of cities) for (const b in c.idleB || {}) {
     if (BUILDINGS[b].calm && g.unrest(c).net > -2 && g.canWake(c, b).ok) { g.wakeBuilding(c, b); return; }
   }
-  if (net <= 1 || pl.gold < reserve * 3) return;
+  if (pl.gold < reserve) return;
   let best = null, bv = 0;
   for (const c of cities) for (const b in c.idleB || {}) {
     const B = BUILDINGS[b];
     const spare = g.laborers(c) + g.jobs(c).tiles.filter(t => !g.tiles[t].imp).length;
-    const v = SLOTS[b] ? (spare > 0 ? 2 : 0)
+    const v = SLOTS[b] ? (spare > 0 || slotWanted(g, c, b) ? 2 : 0)
       : B.calm ? (g.unrest(c).net > -2 ? 3 : 0)
       : builtValue(g, c, b) - 0.5;
-    if (v > bv && g.canWake(c, b).ok) { bv = v; best = [c, b]; }
+    // a valuable building wakes while the realm can carry its upkeep; anything else only when rich
+    const add = B.cost * UPKEEP_PER_COST / 2;
+    const ok = v >= 2 ? net - add >= -2 : pl.gold >= 2 * reserve && net - add >= -1;
+    if (ok && v > bv && g.canWake(c, b).ok) { bv = v; best = [c, b]; }
   }
   if (best && bv >= 1) g.wakeBuilding(best[0], best[1]);
 }
@@ -5992,7 +6205,7 @@ function manageBuildings(g, pid, reserve) {
 function spend(g, pid, prof) {
   const pl = g.players[pid];
   researchAct(g, pid);
-  if (g.jobsOn()) setFoci(g, pid, prof);
+  if (g.jobsOn()) { setFoci(g, pid, prof); chooseGov(g, pid); }
   // hurry policy: spend gold on labor only above a reserve (upkeep, subsidies, emergencies),
   // or when a city is threatened
   const nC = g.cities.filter(c => c.owner === pid).length;
@@ -7068,6 +7281,7 @@ class Renderer {
 
 
 
+
 // jobs economy: what a worked tile gives, as text ("+2 food, +1 labor, +1 copper")
 const num = (n) => Math.round(n * 10) / 10;
 function outText(o) {
@@ -7430,6 +7644,7 @@ function initInput() {
     else if (e.key === 't' || e.key === 'T') showTech();
     else if (e.key === 'd' || e.key === 'D') showDiplomacy();
     else if (e.key === 'g' || e.key === 'G') showGoods();
+    else if (e.key === 'o' || e.key === 'O') showGov();
     else if (e.key === 'p' || e.key === 'P') showChains();
     else if (e.key === 'y' || e.key === 'Y') { $('mapYields').checked = !$('mapYields').checked; R.showYields = $('mapYields').checked; R.dirty = true; }
     else if (e.key === 'l' || e.key === 'L') { $('mapLabels').checked = !$('mapLabels').checked; R.showLabels = $('mapLabels').checked; R.dirty = true; }
@@ -7449,6 +7664,7 @@ function initInput() {
   $('mapLabels').onchange = () => { R.showLabels = $('mapLabels').checked; R.dirty = true; };
   $('mapYields').onchange = () => { R.showYields = $('mapYields').checked; R.dirty = true; };
   $('btnTribes').onclick = showTribes;
+  $('tribeHome').onclick = showGov;
   $('btnDiplo').onclick = showDiplomacy;
   $('goodsBar').onclick = showGoods;
   $('knowStat').onclick = showTech;
@@ -7623,7 +7839,9 @@ function updateTopbar() {
   $('tribeChip').style.background = pl.color;
   $('tribeChip').style.borderColor = pl.color2 || '#111';
   $('tribeName').textContent = pl.name;
-  $('tribeHome').textContent = SPECIALTY[pl.home].name + ' people';
+  $('tribeHome').textContent = SPECIALTY[pl.home].name + ' people' + (game.jobsOn() ? ' · ' + GOVERNMENTS[game.govOf(pl.id)].name : '');
+  $('tribeHome').title = game.jobsOn() ? 'Government and classes (O)' : '';
+  $('tribeHome').style.cursor = game.jobsOn() ? 'pointer' : '';
   $('tribeHome').style.background = SPECIALTY[pl.home].color;
   $('tribeHome').style.color = '#111';
   $('gold').textContent = pl.gold;
@@ -7729,6 +7947,8 @@ function basketBlock(c) {
     return `<div class="row"><span>${label}</span><span>${ks.map(b => `${f(B.got[b.good] || 0)}/${f(B.want[b.good])} ${STRATEGIC[b.good].name.toLowerCase()}`).join(', ')} · ${eff}</span></div>`;
   };
   let h = tier('comfort', 'Comforts') + tier('luxury', 'Luxuries');
+  const C = game.classesOf(c), pc = v => v == null ? '—' : Math.round(v * 100) + '%';
+  h += `<div class="row"><span>Classes</span><span>${CLASSES.filter(k => C[k] > 0.05).map(k => { const F = c.classFill?.[k] || {}; return `${f(C[k])} ${CLASS_NAME[k].toLowerCase()} <span class="dim">(comforts ${pc(F.comfort)}, luxuries ${pc(F.luxury)})</span>`; }).join(', ')}</span></div>`;
   if (!game.isConnected(c)) h += `<div class="desc dim">Cut off: it gets nothing from the stockpile.</div>`;
   return h;
 }
@@ -8378,13 +8598,44 @@ function subjectsHTML(pid, mine) {
 }
 
 // ------------------------------------------------------------ goods
+// Government and classes (jobs economy)
+function showGov() {
+  if (!game || !game.jobsOn()) return;
+  const pid = R.viewer, pl = game.players[pid], cur = game.govOf(pid), G = GOVERNMENTS[cur];
+  const M = game.classMood(pid), pc = v => Math.round(v * 100) + '%';
+  const fills = {};
+  for (const k of CLASSES) { fills[k] = { c: [0, 0], l: [0, 0] }; }
+  for (const c of game.cities) if (c.owner === pid) { const C = game.classesOf(c); for (const k of CLASSES) { const F = c.classFill?.[k]; if (!F || !C[k]) continue; if (F.comfort != null) { fills[k].c[0] += C[k] * F.comfort; fills[k].c[1] += C[k]; } if (F.luxury != null) { fills[k].l[0] += C[k] * F.luxury; fills[k].l[1] += C[k]; } } }
+  let h = `<h2>Government: ${G.name}</h2><p>Backed by the <b>${CLASS_NAME[G.base].toLowerCase()}</b>, whose comforts and luxuries are served first when goods run short, and whose mood counts for more. ${G.perk}</p>`;
+  if (pl.disorder > 0) h += `<p style="color:#ff9a60">Disorder after the change of government: +2 unrest in every city for ${pl.disorder} more turn${pl.disorder > 1 ? 's' : ''}.</p>`;
+  if (pl.govUnhappy) h += `<p style="color:#ff9a60">The ${CLASS_NAME[G.base].toLowerCase()} have been discontented for ${pl.govUnhappy} of ${GOV_FALL.turns} turns. If it goes on, the government falls.</p>`;
+  if (pl.elitePlot) h += `<p style="color:#ff9a60">The elites have been plotting for ${pl.elitePlot} of ${GOV_FALL.coupTurns} turns.</p>`;
+  h += `<table class="tribes"><tr><th>Class</th><th>Citizens</th><th>Wants (per head)</th><th>Comforts met</th><th>Luxuries met</th><th>Discontent</th></tr>`;
+  for (const k of CLASSES) {
+    const F = fills[k], wants = CLASS_BASKET[k].map(b => `${STRATEGIC[b.good].name.toLowerCase()} ${b.per >= 1 / 2 ? '1/2' : '1/' + Math.round(1 / b.per)}${b.from > 1 ? ` (level ${b.from}+)` : ''}`).join(', ');
+    const m = M[k].mood;
+    h += `<tr><td><b>${CLASS_NAME[k]}</b>${k === G.base ? ' ★' : ''}</td><td>${Math.round(M[k].n)}</td><td class="dim">${wants}</td><td>${F.c[1] ? pc(F.c[0] / F.c[1]) : '—'}</td><td>${F.l[1] ? pc(F.l[0] / F.l[1]) : '—'}</td><td style="color:${m >= GOV_FALL.mood ? '#ff8060' : m > 1 ? '#ffc060' : '#7ddc6a'}">${m.toFixed(1)}</td></tr>`;
+  }
+  h += `</table><p class="dim">Commoners work tiles, artisans staff city buildings, and elites hold about 1 seat per 5 citizens (+1 in a capital of level 3+). A city's class mix follows its jobs slowly. Discontent: 2 × comforts missing − 2 × luxuries met + half the city's unrest. A government falls when its base stays at ${GOV_FALL.mood}+ for ${GOV_FALL.turns} turns; elites shut out of power seize it after ${GOV_FALL.coupTurns}. A new government is safe from both for ${GOV_FALL.cooldown} turns.</p><h4>Reform</h4><div class="opts">`;
+  for (const [k, X] of Object.entries(GOVERNMENTS)) {
+    if (k === cur) continue;
+    const chk = game.canReform(pid, k);
+    h += `<button data-reform="${k}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${X.name} <small>backed by ${CLASS_NAME[X.base].toLowerCase()}. ${X.perk} ${GOV_FALL.disorder} turns of disorder.${chk.ok ? '' : ' ' + esc(chk.why)}</small></button>`;
+  }
+  openModal(h + '</div>');
+  for (const b of document.querySelectorAll('[data-reform]')) b.onclick = () => {
+    if (!confirm(`Reform into a ${GOVERNMENTS[b.dataset.reform].name.toLowerCase()}? Every city gets +2 unrest for ${GOV_FALL.disorder} turns.`)) return;
+    const r = game.reform(pid, b.dataset.reform); if (!r.ok) toast(r.why); refreshAll(); showGov();
+  };
+}
+
 function showGoods() {
   if (!game) return;
   const pid = R.viewer, pl = game.players[pid];
   const st = game.stock(pid), prod = game.production(pid), need = { ...game.supplyNeed(pid) }, lost = game.stranded(pid), cap = game.stockCap(pid);
   for (const gk of Object.keys(GROUPS)) if (need[gk]) { const m = game.preferredMember(pid, gk); need[m] = (need[m] || 0) + need[gk]; }
   let h = `<h2>Strategic goods <button id="btnChains" style="float:right;margin-right:40px;font-size:13px">Production chains (P)</button></h2><p class="dim">Goods come from deposits worked by improvements (at most 2 of a good per city, doubled by its specialty building) and flow into one national stockpile (cap ${cap}: 8 + 2 per city), but only from cities connected to your capital. They are spent to train advanced units and raise buildings, and every 4 units that needed a good keep consuming 1 per turn as supply. Cities of level 3+ <b>eat</b> food (level − 2 each). Hungry cities stop growing and grow restless, and cut-off cities eat only what they grow. Cities of level 4+ take one of each <b>luxury</b> (cloth, spice), largest first, and each calms them by 1. Cities of level 6+ with none grumble.</p>`;
-  if (game.jobsOn()) h = h.replace(/Cities of level 3\+ <b>eat<\/b>.*?grumble\./, `Cities draw food from the stockpile only when their own farms fall short. Cities also consume goods by size: <b>comforts</b> (${BASKET.filter(b => b.tier === 'comfort').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}) and <b>luxuries</b> (${BASKET.filter(b => b.tier === 'luxury').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}). Each good is shared out in proportion to what cities want. Unmet comforts raise unrest by up to 2 and fully met ones calm by 1; luxuries calm by up to 2. The stockpile keeps one turn's surplus food (${game.foodCap(pid)} now, +5 per Granary); food past it is sold along your trade routes${pl.lastFoodSold ? ` (${pl.lastFoodSold} last turn)` : ''} or spoils${pl.lastFoodSpoiled ? ` (${pl.lastFoodSpoiled} last turn)` : ''}.${game.leviesOf(pid).map(l => ` ${l.from === pid ? `You pay the ${esc(game.players[l.to].name)}` : `The ${esc(game.players[l.from].name)} pay you`} ${l.n} ${STRATEGIC[l.k].name.toLowerCase()} a turn until turn ${l.until}.`).join('')}`);
+  if (game.jobsOn()) h = h.replace(/Cities of level 3\+ <b>eat<\/b>.*?grumble\./, `Cities draw food from the stockpile only when their own farms fall short. Each class in each city consumes its own <b>comforts</b> and <b>luxuries</b>: commoners cloth (from level 3) and spice (level 5); artisans tools and fine goods; elites cloth, bronze, spice and fine goods (see Government, O). Your government's base class is served first when a good runs short; the rest share what is left in proportion to what they want. Unmet comforts raise unrest by up to 2 and fully met ones calm by 1; luxuries calm by up to 2. The stockpile keeps one turn's surplus food (${game.foodCap(pid)} now, +5 per Granary); food past it is sold along your trade routes${pl.lastFoodSold ? ` (${pl.lastFoodSold} last turn)` : ''} or spoils${pl.lastFoodSpoiled ? ` (${pl.lastFoodSpoiled} last turn)` : ''}.${game.leviesOf(pid).map(l => ` ${l.from === pid ? `You pay the ${esc(game.players[l.to].name)}` : `The ${esc(game.players[l.from].name)} pay you`} ${l.n} ${STRATEGIC[l.k].name.toLowerCase()} a turn until turn ${l.until}.`).join('')}`);
   h += `<table class="tribes"><tr><th>Good</th><th>Stock</th><th>Produced</th><th>Made / used</th><th>Army supply</th><th>Cities ${game.jobsOn() ? 'use' : 'eat'}</th><th>Stranded</th><th>Comes from</th><th>Used by</th></tr>`;
   for (const k of GOOD_KEYS) {
     if (!game.jobsOn() && RECIPES[k]?.jobs) continue;
@@ -8731,7 +8982,7 @@ function showHelp() {
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
   <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
-  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary, which any city can build; plains cities also get +1 food per worked farm from theirs); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 5 unrest for comforts and 4 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities. Buildings cost gold upkeep each turn: a tenth of their build cost (a 5-labor building costs 0.5), half for a job building nobody works, with the first 1 gold in each city free. From a city's panel you can <b>idle</b> a building (it stops working and pays half upkeep; waking it costs a quarter of its build in labor) or <b>abandon</b> it (no upkeep, but it falls into ruin after 20 turns; restoring it before then costs half its build). An empty treasury idles buildings on its own, empty job buildings first, then the costliest; calming buildings are spared.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary, which any city can build; plains cities also get +1 food per worked farm from theirs); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Citizens fall into three <b>classes</b>: commoners work tiles, artisans staff city buildings, and elites hold about 1 seat per 5 citizens (+1 in a capital of level 3+); a city's mix follows its jobs slowly. Each class wants its own goods: commoners cloth (from level 3) and spice (from level 5), artisans tools and fine goods, elites cloth, bronze, spice and fine goods. A city's comforts and luxuries met are its classes' averaged by head count and by the weight your <b>government</b> gives each (open it with O or by clicking your people's tag). A Chiefdom (elites) feeds two soldiers per city; a Merchant council (artisans) gets an extra trade route, fuller routes and more from workshops; an Assembly (commoners) grows and works faster but elites resent it. The government serves its base first when goods run short. If the base stays discontented for 8 turns the government falls to the class with the most weight, and elites shut out of power seize it after 10; each change brings 3 turns of disorder (+2 unrest everywhere). You can also reform deliberately, once every 20 turns. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 5 unrest for comforts and 4 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities. Buildings cost gold upkeep each turn: a tenth of their build cost (a 5-labor building costs 0.5), half for a job building nobody works, with the first 1 gold in each city free. From a city's panel you can <b>idle</b> a building (it stops working and pays half upkeep; waking it costs a quarter of its build in labor) or <b>abandon</b> it (no upkeep, but it falls into ruin after 20 turns; restoring it before then costs half its build). An empty treasury idles buildings on its own, empty job buildings first, then the costliest; calming buildings are spared.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
   <li>Your unit cap is the sum of (city level + 1). ${game?.jobsOn?.() ? 'In the jobs economy units cost no gold: they eat food (see above).' : 'Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.'}</li></ul>
   <h3>Labor</h3>
