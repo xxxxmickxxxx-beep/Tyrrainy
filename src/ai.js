@@ -1,5 +1,6 @@
 // Computer opponents. Greedy heuristics, fast enough for 8 tribes on huge maps.
-import { UNITS, TECHS, IMPROVEMENTS, BUILDINGS, WONDERS, KIN_DIST, TERRAIN, SPECIALTY, impYield, INPUT_GOODS, RECIPES, GROUPS } from './data.js';
+import { UNITS, TECHS, IMPROVEMENTS, BUILDINGS, WONDERS, KIN_DIST, TERRAIN, SPECIALTY, impYield, INPUT_GOODS, RECIPES, GROUPS, GOOD_DOUBLER } from './data.js';
+import { SLOTS } from './jobs.js';
 import { REVOLT_AT } from './game.js';
 import { SUBSIDIES, GRAND } from './data.js';
 
@@ -647,9 +648,53 @@ function grandAct(g, pid, cities) {
   }
 }
 
+// ---- jobs economy: the AI steers its cities through the same governor the player uses
+// Pick each city's focus from its situation: feed a hungry city, grow small ones, arm threatened
+// ones, refill an empty treasury, run workshops that have inputs, otherwise stay balanced.
+function chooseFocus(g, pid, c, prof) {
+  const pl = g.players[pid];
+  if (c.hunger > 0 || g.foodSurplus(c) < 0) return 'growth';
+  if (enemiesNear(g, pid, c.idx, 4) > 0) return 'labor';
+  if (c.level <= 3) return 'growth';
+  if (pl.gold < 10 && g.income(pid) < 0) return 'gold';
+  const shops = g.slotsIn(c).filter(b => SLOTS[b].makes && g.inputsFor(pid, SLOTS[b].makes));
+  if (shops.length) return 'goods';
+  if (c.capital && c.level >= 6 && prof.aggression < 0.5) return 'knowledge';
+  return 'balanced';
+}
+function setFoci(g, pid, prof) {
+  for (const c of g.cities) if (c.owner === pid) {
+    const f = chooseFocus(g, pid, c, prof);
+    if ((c.focus || 'balanced') !== f) g.setFocus(c, f);
+  }
+}
+// What a building adds to this city under the jobs economy, per point of labor. Slot buildings
+// are worth only the citizens free to staff them; doublers only the goods the city works now.
+function jobsBuildValue(g, c, b) {
+  const pid = c.owner, B = BUILDINGS[b], S = SLOTS[b];
+  const spare = g.laborers(c);
+  let v = 0.15; // anything with an unmodelled effect still beats idle labor eventually
+  if (S) {
+    const n = Math.min(S.n, spare);
+    if (S.makes) v += g.inputsFor(pid, S.makes) ? n * g.goodValue(pid, S.makes) * 1.1 : 0;
+    else v += n * (S.gold || S.knowledge) * 0.5;
+  }
+  const worked = g.jobs(c).tiles;
+  for (const k of GOOD_DOUBLER[b] || []) {
+    if (k === 'food') v += worked.filter(t => g.tileYield(t) === 'food').length; // +1 food a worked farm
+    else v += worked.filter(t => g.tileYield(t) === k).length * g.goodValue(pid, k);
+  }
+  if (B.pop) v += B.pop * 0.4; // a one-off store of food
+  if (B.gold) v += B.gold * 0.5;
+  if (b === 'market') v += Math.floor(c.level / 2) * 0.4 + 1;
+  if (B.calm) v += g.unrest(c).net > -2 ? B.calm : B.calm * 0.2;
+  return v / B.cost;
+}
+
 function spend(g, pid, prof) {
   const pl = g.players[pid];
   researchAct(g, pid);
+  if (g.jobsOn()) setFoci(g, pid, prof);
   // hurry policy: spend gold on labor only above a reserve (upkeep, subsidies, emergencies),
   // or when a city is threatened
   const nC = g.cities.filter(c => c.owner === pid).length;
@@ -781,7 +826,9 @@ function spend(g, pid, prof) {
       const st = g.stock(pid);
       const canFeed = Object.keys(R.inputs).some(k => st[k] > 0 || (pl.lastProd?.[k] || 0) > 0) || g.routesOf(pid).length > 0;
       if (have >= Math.max(1, Math.ceil(cities.length / 6)) || !canFeed) continue;
-      const c = cities.filter(c => g.isConnected(c) && g.canBuild(c, R.building).ok).sort((a, b) => b.level - a.level)[0];
+      // under jobs a workshop needs free hands: pick the city with the most laborers
+      const c = cities.filter(c => g.isConnected(c) && g.canBuild(c, R.building).ok && (!g.jobsOn() || g.laborers(c) >= 1))
+        .sort((a, b) => g.jobsOn() ? g.laborers(b) - g.laborers(a) || b.level - a.level : b.level - a.level)[0];
       if (c) { g.build(c, R.building); built = true; break; }
     }
     if (built) continue;
@@ -791,7 +838,21 @@ function spend(g, pid, prof) {
       if (built) break;
     }
     if (built) continue;
-    for (const c of cities) {
+    if (g.jobsOn()) {
+      // jobs economy: the best building per labor anywhere in the realm, if it beats saving labor
+      let best = null, bv = 0;
+      for (const c of cities) {
+        if (c === saving) continue;
+        for (const b of g.buildable(c)) {
+          if (Object.values(RECIPES).some(R => R.building === b)) continue;
+          if (!g.canBuild(c, b).ok) continue;
+          const full = (c.labor || 0) >= g.laborCap(c) * 0.6; // labor that would otherwise go to waste
+          const v = jobsBuildValue(g, c, b) + (full ? 1 : 0);
+          if (v > bv && (full || v >= 0.05)) { bv = v; best = [c, b]; }
+        }
+      }
+      if (best) { g.build(best[0], best[1]); built = true; }
+    } else for (const c of cities) {
       for (const b of g.buildable(c)) {
         if (Object.values(RECIPES).some(R => R.building === b)) continue; // workshops are placed deliberately above
         if (g.canBuild(c, b).ok) { g.build(c, b); built = true; break; }

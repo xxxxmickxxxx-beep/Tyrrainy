@@ -96,17 +96,21 @@ export const jobsMethods = {
     const tiles = [], staff = {};
     const goodCount = {};
     const add = t => { tiles.push(t); const g = this.tileYield(t); goodCount[g] = (goodCount[g] || 0) + 1; };
-    for (const t of pins.tiles || []) if (valid.includes(t) && tiles.length < n && !tiles.includes(t)) add(t);
+    this.checkPins(c, valid);
+    for (const t of pins.tiles || []) if (tiles.length < n && !tiles.includes(t)) add(t);
     let used = tiles.length;
     for (const [b, k] of Object.entries(pins.staff || {})) {
       if (!SLOTS[b] || !c.buildings.includes(b)) continue;
       const m = Math.min(k, SLOTS[b].n, n - used);
       if (m > 0) { staff[b] = m; used += m; }
     }
+    // labor is worth less when the city can't spend it: near its labor cap the surplus is lost
+    const fill = (c.labor || 0) / this.capEstimate(c);
+    const laborWorth = F.wLabor * (fill >= 0.9 ? 0.25 : fill >= 0.7 ? 0.6 : 1);
     const food = () => CENTER_FOOD + tiles.reduce((a, t) => a + this.tileFood(c, t), 0) - this.foodUse(c);
     while (used < n) {
       const s = food();
-      let best = null, bestV = F.wLabor; // a laborer is the default job
+      let best = null, bestV = laborWorth; // a laborer is the default job
       for (const t of valid) {
         if (tiles.includes(t)) continue;
         const g = this.tileYield(t);
@@ -138,6 +142,12 @@ export const jobsMethods = {
     c.jobs = { key: this.jobsKey(c), tiles, staff };
     return c.jobs;
   },
+  // The city's labor cap from its last job assignment (laborCap itself depends on the assignment).
+  capEstimate(c) {
+    const j = c.jobs;
+    const lab = j ? Math.max(0, c.level - j.tiles.length - Object.values(j.staff).reduce((a, n) => a + n, 0)) : Math.ceil(c.level / 2);
+    return 4 * (2 + lab + Math.floor((c.level - lab) / 3) + (c.capital ? 1 : 0));
+  },
   reassignAll(pid) { for (const c of this.cities) if (c.owner === pid) this.assignJobs(c); },
 
   // ---- player steering
@@ -147,21 +157,51 @@ export const jobsMethods = {
     this.assignJobs(c);
     return { ok: true };
   },
-  // Pin a tile as worked, or unpin it (the governor may still choose it).
+  // What a citizen on this tile makes now: food for a food tile, 1 for a goods tile, 0 if it can't be worked.
+  tileWorth(c, t) {
+    if (!this.workable(c).includes(t)) return 0;
+    return this.tileYield(t) === 'food' ? this.tileFood(c, t) : 1;
+  },
+  // A placed citizen stays put until the tile stops paying: it is pillaged, occupied by an enemy,
+  // lost to another city, or its yield falls below what it was when placed. Then the placement
+  // is dropped and the governor takes the citizen back. A yield that rises is remembered.
+  checkPins(c, valid = this.workable(c)) {
+    const P = c.pins;
+    if (!P?.tiles?.length) return;
+    P.val = P.val || {};
+    const keep = [];
+    for (const t of P.tiles) {
+      const w = valid.includes(t) ? (this.tileYield(t) === 'food' ? this.tileFood(c, t) : 1) : 0;
+      const was = P.val[t] ?? w;
+      if (w > 0 && w >= was) { keep.push(t); P.val[t] = w; continue; }
+      delete P.val[t];
+      const why = w === 0 ? (this.tiles[t].ownerCity !== c.id ? 'the tile now belongs elsewhere' : this.tiles[t].damaged ? 'it was pillaged' : 'it can no longer be worked') : `its yield fell from ${was} to ${w}`;
+      this.addLog?.(`${c.name}: a placed citizen was moved off a tile because ${why}.`, c.owner, t);
+    }
+    if (keep.length !== P.tiles.length) { P.tiles = keep; c.pinv = (c.pinv || 0) + 1; }
+  },
+  // Place a citizen on a tile, or release one placed there (the governor may still choose it).
+  // When every citizen is already placed, the earliest tile placement moves to this tile.
   togglePinTile(c, t) {
     c.pins = c.pins || { tiles: [], staff: {} };
+    c.pins.val = c.pins.val || {};
     const i = c.pins.tiles.indexOf(t);
-    if (i >= 0) c.pins.tiles.splice(i, 1);
+    if (i >= 0) { c.pins.tiles.splice(i, 1); delete c.pins.val[t]; }
     else {
-      if (!this.workable(c).includes(t)) return { ok: false, why: 'Nothing to work there' };
+      const w = this.tileWorth(c, t);
+      if (!w) return { ok: false, why: 'Nothing to work there' };
       const pinned = c.pins.tiles.length + Object.values(c.pins.staff).reduce((a, k) => a + k, 0);
-      if (pinned >= c.level) return { ok: false, why: `All ${c.level} citizens are already pinned` };
-      c.pins.tiles.push(t);
+      if (pinned >= c.level) {
+        if (!c.pins.tiles.length) return { ok: false, why: `All ${c.level} citizens are placed in buildings` };
+        const old = c.pins.tiles.shift(); delete c.pins.val[old];
+      }
+      c.pins.tiles.push(t); c.pins.val[t] = w;
     }
     c.pinv = (c.pinv || 0) + 1;
     this.assignJobs(c);
     return { ok: true };
   },
+  pinCount(c) { return c.pins ? c.pins.tiles.length + Object.values(c.pins.staff).reduce((a, k) => a + k, 0) : 0; },
   pinStaff(c, b, d) {
     if (!SLOTS[b] || !c.buildings.includes(b)) return { ok: false, why: 'No such building here' };
     c.pins = c.pins || { tiles: [], staff: {} };

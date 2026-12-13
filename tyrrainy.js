@@ -2481,17 +2481,21 @@ const jobsMethods = {
     const tiles = [], staff = {};
     const goodCount = {};
     const add = t => { tiles.push(t); const g = this.tileYield(t); goodCount[g] = (goodCount[g] || 0) + 1; };
-    for (const t of pins.tiles || []) if (valid.includes(t) && tiles.length < n && !tiles.includes(t)) add(t);
+    this.checkPins(c, valid);
+    for (const t of pins.tiles || []) if (tiles.length < n && !tiles.includes(t)) add(t);
     let used = tiles.length;
     for (const [b, k] of Object.entries(pins.staff || {})) {
       if (!SLOTS[b] || !c.buildings.includes(b)) continue;
       const m = Math.min(k, SLOTS[b].n, n - used);
       if (m > 0) { staff[b] = m; used += m; }
     }
+    // labor is worth less when the city can't spend it: near its labor cap the surplus is lost
+    const fill = (c.labor || 0) / this.capEstimate(c);
+    const laborWorth = F.wLabor * (fill >= 0.9 ? 0.25 : fill >= 0.7 ? 0.6 : 1);
     const food = () => CENTER_FOOD + tiles.reduce((a, t) => a + this.tileFood(c, t), 0) - this.foodUse(c);
     while (used < n) {
       const s = food();
-      let best = null, bestV = F.wLabor; // a laborer is the default job
+      let best = null, bestV = laborWorth; // a laborer is the default job
       for (const t of valid) {
         if (tiles.includes(t)) continue;
         const g = this.tileYield(t);
@@ -2523,6 +2527,12 @@ const jobsMethods = {
     c.jobs = { key: this.jobsKey(c), tiles, staff };
     return c.jobs;
   },
+  // The city's labor cap from its last job assignment (laborCap itself depends on the assignment).
+  capEstimate(c) {
+    const j = c.jobs;
+    const lab = j ? Math.max(0, c.level - j.tiles.length - Object.values(j.staff).reduce((a, n) => a + n, 0)) : Math.ceil(c.level / 2);
+    return 4 * (2 + lab + Math.floor((c.level - lab) / 3) + (c.capital ? 1 : 0));
+  },
   reassignAll(pid) { for (const c of this.cities) if (c.owner === pid) this.assignJobs(c); },
 
   // ---- player steering
@@ -2532,21 +2542,51 @@ const jobsMethods = {
     this.assignJobs(c);
     return { ok: true };
   },
-  // Pin a tile as worked, or unpin it (the governor may still choose it).
+  // What a citizen on this tile makes now: food for a food tile, 1 for a goods tile, 0 if it can't be worked.
+  tileWorth(c, t) {
+    if (!this.workable(c).includes(t)) return 0;
+    return this.tileYield(t) === 'food' ? this.tileFood(c, t) : 1;
+  },
+  // A placed citizen stays put until the tile stops paying: it is pillaged, occupied by an enemy,
+  // lost to another city, or its yield falls below what it was when placed. Then the placement
+  // is dropped and the governor takes the citizen back. A yield that rises is remembered.
+  checkPins(c, valid = this.workable(c)) {
+    const P = c.pins;
+    if (!P?.tiles?.length) return;
+    P.val = P.val || {};
+    const keep = [];
+    for (const t of P.tiles) {
+      const w = valid.includes(t) ? (this.tileYield(t) === 'food' ? this.tileFood(c, t) : 1) : 0;
+      const was = P.val[t] ?? w;
+      if (w > 0 && w >= was) { keep.push(t); P.val[t] = w; continue; }
+      delete P.val[t];
+      const why = w === 0 ? (this.tiles[t].ownerCity !== c.id ? 'the tile now belongs elsewhere' : this.tiles[t].damaged ? 'it was pillaged' : 'it can no longer be worked') : `its yield fell from ${was} to ${w}`;
+      this.addLog?.(`${c.name}: a placed citizen was moved off a tile because ${why}.`, c.owner, t);
+    }
+    if (keep.length !== P.tiles.length) { P.tiles = keep; c.pinv = (c.pinv || 0) + 1; }
+  },
+  // Place a citizen on a tile, or release one placed there (the governor may still choose it).
+  // When every citizen is already placed, the earliest tile placement moves to this tile.
   togglePinTile(c, t) {
     c.pins = c.pins || { tiles: [], staff: {} };
+    c.pins.val = c.pins.val || {};
     const i = c.pins.tiles.indexOf(t);
-    if (i >= 0) c.pins.tiles.splice(i, 1);
+    if (i >= 0) { c.pins.tiles.splice(i, 1); delete c.pins.val[t]; }
     else {
-      if (!this.workable(c).includes(t)) return { ok: false, why: 'Nothing to work there' };
+      const w = this.tileWorth(c, t);
+      if (!w) return { ok: false, why: 'Nothing to work there' };
       const pinned = c.pins.tiles.length + Object.values(c.pins.staff).reduce((a, k) => a + k, 0);
-      if (pinned >= c.level) return { ok: false, why: `All ${c.level} citizens are already pinned` };
-      c.pins.tiles.push(t);
+      if (pinned >= c.level) {
+        if (!c.pins.tiles.length) return { ok: false, why: `All ${c.level} citizens are placed in buildings` };
+        const old = c.pins.tiles.shift(); delete c.pins.val[old];
+      }
+      c.pins.tiles.push(t); c.pins.val[t] = w;
     }
     c.pinv = (c.pinv || 0) + 1;
     this.assignJobs(c);
     return { ok: true };
   },
+  pinCount(c) { return c.pins ? c.pins.tiles.length + Object.values(c.pins.staff).reduce((a, k) => a + k, 0) : 0; },
   pinStaff(c, b, d) {
     if (!SLOTS[b] || !c.buildings.includes(b)) return { ok: false, why: 'No such building here' };
     c.pins = c.pins || { tiles: [], staff: {} };
@@ -4573,6 +4613,7 @@ Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, va
 
 
 
+
 const HOME_TECH_BIAS = {
   plains: { agriculture: 4, husbandry: 2, riding: 3 },
   hilltop: { mining: 4, masonry: 3, archery: 1, shieldwall: 1 },
@@ -5217,9 +5258,53 @@ function grandAct(g, pid, cities) {
   }
 }
 
+// ---- jobs economy: the AI steers its cities through the same governor the player uses
+// Pick each city's focus from its situation: feed a hungry city, grow small ones, arm threatened
+// ones, refill an empty treasury, run workshops that have inputs, otherwise stay balanced.
+function chooseFocus(g, pid, c, prof) {
+  const pl = g.players[pid];
+  if (c.hunger > 0 || g.foodSurplus(c) < 0) return 'growth';
+  if (enemiesNear(g, pid, c.idx, 4) > 0) return 'labor';
+  if (c.level <= 3) return 'growth';
+  if (pl.gold < 10 && g.income(pid) < 0) return 'gold';
+  const shops = g.slotsIn(c).filter(b => SLOTS[b].makes && g.inputsFor(pid, SLOTS[b].makes));
+  if (shops.length) return 'goods';
+  if (c.capital && c.level >= 6 && prof.aggression < 0.5) return 'knowledge';
+  return 'balanced';
+}
+function setFoci(g, pid, prof) {
+  for (const c of g.cities) if (c.owner === pid) {
+    const f = chooseFocus(g, pid, c, prof);
+    if ((c.focus || 'balanced') !== f) g.setFocus(c, f);
+  }
+}
+// What a building adds to this city under the jobs economy, per point of labor. Slot buildings
+// are worth only the citizens free to staff them; doublers only the goods the city works now.
+function jobsBuildValue(g, c, b) {
+  const pid = c.owner, B = BUILDINGS[b], S = SLOTS[b];
+  const spare = g.laborers(c);
+  let v = 0.15; // anything with an unmodelled effect still beats idle labor eventually
+  if (S) {
+    const n = Math.min(S.n, spare);
+    if (S.makes) v += g.inputsFor(pid, S.makes) ? n * g.goodValue(pid, S.makes) * 1.1 : 0;
+    else v += n * (S.gold || S.knowledge) * 0.5;
+  }
+  const worked = g.jobs(c).tiles;
+  for (const k of GOOD_DOUBLER[b] || []) {
+    if (k === 'food') v += worked.filter(t => g.tileYield(t) === 'food').length; // +1 food a worked farm
+    else v += worked.filter(t => g.tileYield(t) === k).length * g.goodValue(pid, k);
+  }
+  if (B.pop) v += B.pop * 0.4; // a one-off store of food
+  if (B.gold) v += B.gold * 0.5;
+  if (b === 'market') v += Math.floor(c.level / 2) * 0.4 + 1;
+  if (B.calm) v += g.unrest(c).net > -2 ? B.calm : B.calm * 0.2;
+  return v / B.cost;
+}
+
 function spend(g, pid, prof) {
   const pl = g.players[pid];
   researchAct(g, pid);
+  if (g.jobsOn()) setFoci(g, pid, prof);
   // hurry policy: spend gold on labor only above a reserve (upkeep, subsidies, emergencies),
   // or when a city is threatened
   const nC = g.cities.filter(c => c.owner === pid).length;
@@ -5351,7 +5436,9 @@ function spend(g, pid, prof) {
       const st = g.stock(pid);
       const canFeed = Object.keys(R.inputs).some(k => st[k] > 0 || (pl.lastProd?.[k] || 0) > 0) || g.routesOf(pid).length > 0;
       if (have >= Math.max(1, Math.ceil(cities.length / 6)) || !canFeed) continue;
-      const c = cities.filter(c => g.isConnected(c) && g.canBuild(c, R.building).ok).sort((a, b) => b.level - a.level)[0];
+      // under jobs a workshop needs free hands: pick the city with the most laborers
+      const c = cities.filter(c => g.isConnected(c) && g.canBuild(c, R.building).ok && (!g.jobsOn() || g.laborers(c) >= 1))
+        .sort((a, b) => g.jobsOn() ? g.laborers(b) - g.laborers(a) || b.level - a.level : b.level - a.level)[0];
       if (c) { g.build(c, R.building); built = true; break; }
     }
     if (built) continue;
@@ -5361,7 +5448,21 @@ function spend(g, pid, prof) {
       if (built) break;
     }
     if (built) continue;
-    for (const c of cities) {
+    if (g.jobsOn()) {
+      // jobs economy: the best building per labor anywhere in the realm, if it beats saving labor
+      let best = null, bv = 0;
+      for (const c of cities) {
+        if (c === saving) continue;
+        for (const b of g.buildable(c)) {
+          if (Object.values(RECIPES).some(R => R.building === b)) continue;
+          if (!g.canBuild(c, b).ok) continue;
+          const full = (c.labor || 0) >= g.laborCap(c) * 0.6; // labor that would otherwise go to waste
+          const v = jobsBuildValue(g, c, b) + (full ? 1 : 0);
+          if (v > bv && (full || v >= 0.05)) { bv = v; best = [c, b]; }
+        }
+      }
+      if (best) { g.build(best[0], best[1]); built = true; }
+    } else for (const c of cities) {
       for (const b of g.buildable(c)) {
         if (Object.values(RECIPES).some(R => R.building === b)) continue; // workshops are placed deliberately above
         if (g.canBuild(c, b).ok) { g.build(c, b); built = true; break; }
@@ -5375,6 +5476,7 @@ function spend(g, pid, prof) {
 
 // ---- src/render.js ----
 // Canvas renderer: terrain, rivers, borders, cities, units, fog, overlays.
+
 
 
 
@@ -5403,6 +5505,7 @@ class Renderer {
     this.revealAll = false;
     this.mapMode = 'terrain'; // terrain | political | culture | specialty | unrest
     this.showLabels = true;
+    this.showYields = false;
     this.patterns = new Map();
     this.dpr = window.devicePixelRatio || 1;
     this.resize();
@@ -5672,6 +5775,7 @@ class Renderer {
       }
       this.drawUnit(u, x, y, S);
     }
+    if (this.showYields) this.drawYields(list, explored);
     // selection ring
     if (this.selected != null) {
       const [x, y] = this.tileCenter(this.selected);
@@ -6007,6 +6111,73 @@ class Renderer {
         ctx.fillStyle = k === 'mine' ? '#c0c0d8' : '#d8d0b0';
         ctx.fillRect(x - S * 0.22, y + S * 0.15, S * 0.44, S * 0.06);
         break;
+    }
+  }
+
+  // Yields overlay: what each improved tile in a city's land makes, and which ones a citizen works.
+  // Worked tiles get a filled badge with the owner's color; placed-by-hand ones a pin. The selected
+  // city's land is outlined and its center shows its free food.
+  drawYields(list, explored) {
+    const g = this.game, ctx = this.ctx, S = this.size;
+    if (S < 9) return;
+    const jobs = g.jobsOn?.();
+    const selCity = this.selected != null ? g.cityAt(this.selected) : null;
+    const cache = new Map();
+    const workedBy = (c) => {
+      if (!cache.has(c.id)) cache.set(c.id, new Set(jobs ? g.jobs(c).tiles : g.cityTiles(c)));
+      return cache.get(c.id);
+    };
+    const fs = Math.max(9, Math.round(S * 0.36));
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (const i of list) {
+      if (explored && !explored[i]) continue;
+      const tl = g.tiles[i];
+      if (tl.ownerCity == null) continue;
+      const c = g.cityById(tl.ownerCity);
+      if (!c) continue;
+      if (!this.revealAll && c.owner !== this.viewer && c !== selCity) continue;
+      const [x, y] = this.tileCenter(i);
+      if (x < -S || y < -S || x > this.vw + S || y > this.vh + S) continue;
+      if (selCity && c === selCity) {
+        this.hexPath(x, y, S * 0.9);
+        ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 1.2; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
+      }
+      if (i === c.idx) {
+        if (jobs && c === selCity) this.yieldBadge(x + S * 0.55, y - S * 0.55, `+${CENTER_FOOD}`, STRATEGIC.food.color, true, false, g.players[c.owner].color, fs);
+        continue;
+      }
+      const good = g.tileYield(i);
+      if (!tl.imp || !good) continue;
+      const amt = good === 'food' ? (jobs ? g.tileFood(c, i) : 1) : 1;
+      const label = good === 'food' ? String(amt) : STRATEGIC[good].short;
+      const worked = workedBy(c).has(i);
+      const pinned = jobs && g.pinnedTile(c, i);
+      this.yieldBadge(x, y + S * 0.48, label, STRATEGIC[good].color, worked, pinned, g.players[c.owner].color, fs);
+    }
+    ctx.textBaseline = 'alphabetic';
+  }
+  yieldBadge(x, y, label, color, worked, pinned, ownerCol, fs) {
+    const ctx = this.ctx;
+    ctx.font = `bold ${fs}px sans-serif`;
+    const w = Math.max(fs * 1.5, ctx.measureText(label).width + fs * 0.7), h = fs * 1.25;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x - w / 2, y - h / 2, w, h, h / 2); else ctx.rect(x - w / 2, y - h / 2, w, h);
+    ctx.fillStyle = worked ? 'rgba(12,18,26,0.92)' : 'rgba(12,18,26,0.45)';
+    ctx.fill();
+    ctx.lineWidth = worked ? 2 : 1;
+    ctx.strokeStyle = worked ? ownerCol : 'rgba(255,255,255,0.35)';
+    ctx.stroke();
+    ctx.fillStyle = worked ? color : 'rgba(220,220,220,0.55)';
+    ctx.fillText(label, x, y + 0.5);
+    if (worked) { // a citizen: small head above the badge
+      ctx.beginPath(); ctx.arc(x - w / 2 + 1, y - h / 2 + 1, fs * 0.28, 0, Math.PI * 2);
+      ctx.fillStyle = ownerCol; ctx.fill(); ctx.strokeStyle = '#111'; ctx.lineWidth = 1; ctx.stroke();
+    }
+    if (pinned) { // placed by hand: a white pin on the right
+      const px = x + w / 2, py = y - h / 2;
+      ctx.beginPath(); ctx.arc(px, py, fs * 0.26, 0, Math.PI * 2); ctx.fillStyle = '#fff'; ctx.fill();
+      ctx.strokeStyle = '#c03030'; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(px, py + fs * 0.26); ctx.lineTo(px, py + fs * 0.6); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
     }
   }
 
@@ -6510,6 +6681,7 @@ function initInput() {
     else if (e.key === 'd' || e.key === 'D') showDiplomacy();
     else if (e.key === 'g' || e.key === 'G') showGoods();
     else if (e.key === 'p' || e.key === 'P') showChains();
+    else if (e.key === 'y' || e.key === 'Y') { $('mapYields').checked = !$('mapYields').checked; R.showYields = $('mapYields').checked; R.dirty = true; }
     else if (e.key === 'l' || e.key === 'L') { $('mapLabels').checked = !$('mapLabels').checked; R.showLabels = $('mapLabels').checked; R.dirty = true; }
     else if (e.key === 'm' || e.key === 'M') { const o = [...$('mapMode').options].map(x => x.value); setMapMode(o[(o.indexOf(R.mapMode) + 1) % o.length]); }
     else if (e.key === 's' || e.key === 'S') { const u = selUnit(); if (u && u.type === 'settler') doSettle(u); }
@@ -6525,6 +6697,7 @@ function initInput() {
   $('btnTech').onclick = showTech;
   $('mapMode').onchange = () => setMapMode($('mapMode').value);
   $('mapLabels').onchange = () => { R.showLabels = $('mapLabels').checked; R.dirty = true; };
+  $('mapYields').onchange = () => { R.showYields = $('mapYields').checked; R.dirty = true; };
   $('btnTribes').onclick = showTribes;
   $('btnDiplo').onclick = showDiplomacy;
   $('goodsBar').onclick = showGoods;
@@ -6574,6 +6747,17 @@ function onTileClick(i) {
   const pid = R.viewer;
   const pl = game.players[pid];
   if (!watchMode && !pl.explored[i]) { deselect(); return; }
+  if (R.showYields && game.jobsOn() && sel?.kind === 'city' && myTurn()) {
+    const c = game.cityById(sel.id);
+    if (c && c.owner === pid && i !== c.idx && game.tiles[i].ownerCity === c.id) {
+      if (game.workable(c).includes(i) || game.pinnedTile(c, i)) {
+        const r = game.togglePinTile(c, i);
+        if (!r.ok) toast(r.why);
+        refreshAll(); R.dirty = true;
+      } else toast(`${c.name} has nothing to work there: improve the tile first`);
+      return;
+    }
+  }
   const u = selUnit();
   if (u && myTurn() && u.owner === pid) {
     const h = R.highlights.get(i);
@@ -6770,6 +6954,15 @@ function traitName(t) {
 }
 
 // Citizens and jobs (jobs economy): food and growth, the governor's focus, who works where.
+// Building text under the jobs economy: one-off "+N pop" grants become stored food, and slot
+// buildings say how many citizens they can employ.
+function bdesc(b) {
+  const B = BUILDINGS[b];
+  if (!game.jobsOn()) return B.desc;
+  let d = B.desc.replace(/\+(\d) pop/g, '+$1 pop worth of food').replace("doubles the city's food", '+1 food on every worked food tile');
+  if (SLOTS[b]) d += ` Employs up to ${SLOTS[b].n} ${SLOTS[b].job.toLowerCase()}${SLOTS[b].n > 1 ? 's' : ''}${SLOTS[b].makes ? ': each one runs one conversion' : ''}.`;
+  return d;
+}
 function citizensBlock(c, canAct) {
   const j = game.jobs(c);
   const made = game.cityFood(c), use = game.foodUse(c), s = made - use;
@@ -6810,11 +7003,13 @@ function citizensBlock(c, canAct) {
   if (idle.length) {
     const cnt = {};
     for (const t of idle) cnt[game.tiles[t].imp] = (cnt[game.tiles[t].imp] || 0) + 1;
-    h += `<div class="desc dim">Not worked: ${Object.entries(cnt).map(([k, n]) => `${n}× ${IMPROVEMENTS[k].name}`).join(', ')}. Click one on the map to pin a citizen to it.</div>`;
+    h += `<div class="desc dim">Not worked: ${Object.entries(cnt).map(([k, n]) => `${n}× ${IMPROVEMENTS[k].name}`).join(', ')}. Turn on Yields (<kbd>Y</kbd>) and click one on the map to place a citizen there.</div>`;
   }
   if (canAct) {
     h += `<div class="opts">${Object.entries(FOCUS).map(([k, F]) => `<button data-act="focus" data-k="${k}" ${(c.focus || 'balanced') === k ? 'class="primary"' : ''}>${F.name}</button>`).join('')}</div>`;
-    h += `<div class="desc dim">The governor reassigns citizens every turn: no starvation first, then growth, then what the realm is short of, then labor. Focus tilts it; pins override it.${c.pins && (c.pins.tiles.length || Object.keys(c.pins.staff).length) ? ` <button data-act="clearpins">Clear pins</button>` : ''}</div>`;
+    const np = game.pinCount(c);
+    h += `<div class="desc dim">The governor reassigns citizens every turn: no starvation first, then growth, then what the realm is short of, then labor. Focus tilts it. Citizens you place stay put until their tile is pillaged, occupied or yields less.</div>`;
+    h += `<div class="opts"><button data-act="clearpins" ${np ? '' : 'disabled'}>Clear manual placements${np ? ` (${np})` : ''}<small>${np ? 'hand every placed citizen back to the governor' : 'no citizens placed by hand'}</small></button></div>`;
   } else h += `<div class="desc dim">Focus: ${(FOCUS[c.focus] || FOCUS.balanced).name}</div>`;
   return h;
 }
@@ -6869,7 +7064,7 @@ function cityPanel(c) {
     for (const b of game.buildable(c)) {
       const B = BUILDINGS[b];
       const chk = game.canBuild(c, b);
-      h += `<button data-act="build" data-k="${b}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${B.name} ${workLabel(B.cost, chk)}${B.needs ? ` <span class="needs">+ ${game.goodsText(B.needs)}</span>` : ''}<small>${B.desc}</small></button>`;
+      h += `<button data-act="build" data-k="${b}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">${B.name} ${workLabel(B.cost, chk)}${B.needs ? ` <span class="needs">+ ${game.goodsText(B.needs)}</span>` : ''}<small>${bdesc(b)}</small></button>`;
     }
     h += `</div>`;
     const ws = Object.keys(WONDERS).filter(w => WONDERS[w].special === c.specialty);
@@ -7001,8 +7196,8 @@ function tilePanel(i) {
     if (c && game.workable(c).includes(i)) {
       const worked = game.jobs(c).tiles.includes(i), pinned = game.pinnedTile(c, i);
       const g = game.tileYield(i), amt = g === 'food' ? game.tileFood(c, i) : 1;
-      h += `<div class="desc">${worked ? `Worked by a citizen of ${esc(c.name)}` : `Not worked: ${esc(c.name)} has no citizen here`}, yields +${amt} ${STRATEGIC[g].name.toLowerCase()} when worked.${pinned ? ' 📌 Pinned.' : ''}</div>`;
-      if (myTurn()) h += `<button data-act="pintile">${pinned ? 'Unpin (let the governor decide)' : 'Pin a citizen here'}</button>`;
+      h += `<div class="desc">${worked ? `Worked by a citizen of ${esc(c.name)}` : `Not worked: ${esc(c.name)} has no citizen here`}, yields +${amt} ${STRATEGIC[g].name.toLowerCase()} when worked.${pinned ? ' 📌 Placed by you.' : ''}</div>`;
+      if (myTurn()) h += `<button data-act="pintile">${pinned ? 'Release (let the governor decide)' : 'Place a citizen here'}</button>`;
     }
   }
   if (tl.owner === pid && myTurn()) {
@@ -7817,6 +8012,6 @@ function showWin() {
 
 initMenu();
 // debug hook
-window.tyrrainy = { get game() { return game; }, get renderer() { return R; }, runAI, select: (s) => { select(s); refreshAll(); } };
+window.tyrrainy = { get game() { return game; }, get renderer() { return R; }, runAI, select: (s) => { select(s); refreshAll(); }, tap: (i) => onTileClick(i) };
 
 })();

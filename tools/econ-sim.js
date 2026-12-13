@@ -1,0 +1,94 @@
+// Long AI-only runs that record how each tribe's economy develops, for charts and a timelapse.
+//   node tools/econ-sim.js size=tiny players=4 turns=300 seed=a economy=jobs out=/tmp/run.json
+// Writes one JSON file: the map's terrain, a per-turn series for every tribe, sampled map frames
+// (who owns each tile, where the cities are and how big), and the main events.
+import { writeFileSync } from 'node:fs';
+import { Game } from '../src/game.js';
+import { runAI } from '../src/ai.js';
+import { TERRAIN, GOOD_KEYS } from '../src/data.js';
+
+const args = Object.fromEntries(process.argv.slice(2).map(a => a.split('=')));
+const size = args.size || 'tiny', turns = +(args.turns || 300), economy = args.economy || 'jobs';
+const seed = args.seed || 'econ', frameEvery = +(args.frame || 5);
+const t0 = Date.now();
+const g = Game.create({ economy, size, players: +(args.players || 4), humans: 0, seed, mapType: args.type || 'continents', turnLimit: turns });
+const jobs = economy === 'jobs';
+const terr = Object.keys(TERRAIN);
+const out = {
+  seed, size, economy, turns, W: g.W, H: g.H, wrap: !!g.wrap,
+  terrain: g.tiles.map(t => terr.indexOf(t.t)),
+  terrainKeys: terr, terrainColors: terr.map(k => TERRAIN[k].color),
+  players: g.players.map(p => ({ id: p.id, name: p.name, color: p.color, home: p.home, temper: p.temper?.key })),
+  series: [], frames: [], events: [],
+};
+const ev = (type, text) => out.events.push({ turn: g.turn, type, text });
+g.listeners.push((t, d) => {
+  if (t === 'capture') ev('capture', `${g.players[d.pid]?.name} took ${d.c?.name} from ${g.players[d.old]?.name ?? 'rebels'}`);
+  if (t === 'diplo' && d.type === 'war') ev('war', `${g.players[d.a]?.name || d.a} and ${g.players[d.b]?.name || d.b} went to war`);
+  if (t === 'diplo' && d.type === 'peace') ev('peace', `${g.players[d.a]?.name || d.a} and ${g.players[d.b]?.name || d.b} made peace`);
+  if (t === 'revolt') ev('revolt', `${d.city?.name} revolted against ${g.players[d.old]?.name}`);
+  if (t === 'eliminated') ev('eliminated', `${d?.name} was eliminated`);
+  if (t === 'razed') ev('razed', `${d?.name || 'A city'} was razed`);
+  if (t === 'log' && /starved/.test(d.msg)) ev('starve', d.msg);
+});
+
+function sampleTurn() {
+  const row = { turn: g.turn, p: [] };
+  for (const p of g.players) {
+    const cs = g.cities.filter(c => c.owner === p.id);
+    if (!cs.length && !p.alive) { row.p.push(null); continue; }
+    const prod = p.lastProd || {}, made = p.lastMade || {};
+    const goods = GOOD_KEYS.filter(k => k !== 'food').reduce((a, k) => a + (prod[k] || 0) + (made[k] || 0), 0);
+    let food = 0, eat = 0, laborers = 0, specialists = 0, worked = 0, hungry = 0, stored = 0;
+    for (const c of cs) {
+      if (jobs) {
+        food += g.cityFood(c); eat += g.foodUse(c);
+        const j = g.jobs(c);
+        worked += j.tiles.length;
+        specialists += Object.values(j.staff).reduce((a, n) => a + n, 0);
+        laborers += g.laborers(c);
+        stored += c.food || 0;
+      }
+      if (c.hunger > 0.3) hungry++;
+    }
+    const st = g.stock(p.id);
+    row.p.push({
+      cities: cs.length,
+      citizens: cs.reduce((a, c) => a + c.level, 0),
+      maxLv: Math.max(0, ...cs.map(c => c.level)),
+      food, eat, stored, foodStock: st.food || 0,
+      goods, lost: p.lastOverflow || 0,
+      stock: GOOD_KEYS.reduce((a, k) => a + (st[k] || 0), 0),
+      gold: Math.round(p.gold), income: g.income(p.id),
+      know: +g.knowledgeRate(p.id).toFixed?.(1) || 0, techs: p.techs.length,
+      labor: Math.round(cs.reduce((a, c) => a + g.laborRate(c), 0)),
+      laborers, specialists, worked, hungry,
+      units: g.units.filter(u => u.owner === p.id).length,
+      wars: g.players.filter(q => q.id !== p.id && q.alive && g.hasMet(p.id, q.id) && g.relation(p.id, q.id).state === 'war').length,
+      vassal: g.isVassal(p.id) ? 1 : 0,
+    });
+  }
+  out.series.push(row);
+}
+function frame() {
+  out.frames.push({
+    turn: g.turn,
+    own: g.tiles.map(t => t.owner >= 0 ? String.fromCharCode(97 + t.owner) : '.').join(''), // owner id = char code - 97
+    cities: g.cities.map(c => [c.idx, c.owner, c.level]),
+  });
+}
+
+let last = -1, steps = 0;
+while (!g.winner && steps < 20000) {
+  if (g.turn !== last) {
+    last = g.turn;
+    sampleTurn();
+    if (g.turn % frameEvery === 1 || g.turn === 1) frame();
+  }
+  runAI(g, g.current); g.endTurn(); steps++;
+}
+sampleTurn(); frame();
+out.players = g.players.map(p => ({ id: p.id, name: p.name, color: p.color, home: p.home, temper: p.temper?.key, alive: !!p.alive }));
+out.end = { turn: g.turn, winner: g.winner ? { pid: g.winner.pid, how: g.winner.how } : null, ms: Date.now() - t0 };
+writeFileSync(args.out || `/tmp/econ-${size}-${economy}-${seed}.json`, JSON.stringify(out));
+console.log(`${size} ${economy} ${seed}: ended turn ${g.turn}, winner ${g.winner ? g.players[g.winner.pid].name + ' by ' + g.winner.how : 'none'}, ${((Date.now() - t0) / 1000).toFixed(1)}s`);

@@ -1,5 +1,6 @@
 // Canvas renderer: terrain, rivers, borders, cities, units, fog, overlays.
 import { hexToPixel, pixelToHex, hexCorners, SQRT3 } from './hex.js';
+import { CENTER_FOOD } from './jobs.js';
 import { TERRAIN, SPECIALTY, UNITS, RESOURCES, IMPROVEMENTS, STRATEGIC } from './data.js';
 
 function shade(hex, f) {
@@ -27,6 +28,7 @@ export class Renderer {
     this.revealAll = false;
     this.mapMode = 'terrain'; // terrain | political | culture | specialty | unrest
     this.showLabels = true;
+    this.showYields = false;
     this.patterns = new Map();
     this.dpr = window.devicePixelRatio || 1;
     this.resize();
@@ -296,6 +298,7 @@ export class Renderer {
       }
       this.drawUnit(u, x, y, S);
     }
+    if (this.showYields) this.drawYields(list, explored);
     // selection ring
     if (this.selected != null) {
       const [x, y] = this.tileCenter(this.selected);
@@ -631,6 +634,73 @@ export class Renderer {
         ctx.fillStyle = k === 'mine' ? '#c0c0d8' : '#d8d0b0';
         ctx.fillRect(x - S * 0.22, y + S * 0.15, S * 0.44, S * 0.06);
         break;
+    }
+  }
+
+  // Yields overlay: what each improved tile in a city's land makes, and which ones a citizen works.
+  // Worked tiles get a filled badge with the owner's color; placed-by-hand ones a pin. The selected
+  // city's land is outlined and its center shows its free food.
+  drawYields(list, explored) {
+    const g = this.game, ctx = this.ctx, S = this.size;
+    if (S < 9) return;
+    const jobs = g.jobsOn?.();
+    const selCity = this.selected != null ? g.cityAt(this.selected) : null;
+    const cache = new Map();
+    const workedBy = (c) => {
+      if (!cache.has(c.id)) cache.set(c.id, new Set(jobs ? g.jobs(c).tiles : g.cityTiles(c)));
+      return cache.get(c.id);
+    };
+    const fs = Math.max(9, Math.round(S * 0.36));
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (const i of list) {
+      if (explored && !explored[i]) continue;
+      const tl = g.tiles[i];
+      if (tl.ownerCity == null) continue;
+      const c = g.cityById(tl.ownerCity);
+      if (!c) continue;
+      if (!this.revealAll && c.owner !== this.viewer && c !== selCity) continue;
+      const [x, y] = this.tileCenter(i);
+      if (x < -S || y < -S || x > this.vw + S || y > this.vh + S) continue;
+      if (selCity && c === selCity) {
+        this.hexPath(x, y, S * 0.9);
+        ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 1.2; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
+      }
+      if (i === c.idx) {
+        if (jobs && c === selCity) this.yieldBadge(x + S * 0.55, y - S * 0.55, `+${CENTER_FOOD}`, STRATEGIC.food.color, true, false, g.players[c.owner].color, fs);
+        continue;
+      }
+      const good = g.tileYield(i);
+      if (!tl.imp || !good) continue;
+      const amt = good === 'food' ? (jobs ? g.tileFood(c, i) : 1) : 1;
+      const label = good === 'food' ? String(amt) : STRATEGIC[good].short;
+      const worked = workedBy(c).has(i);
+      const pinned = jobs && g.pinnedTile(c, i);
+      this.yieldBadge(x, y + S * 0.48, label, STRATEGIC[good].color, worked, pinned, g.players[c.owner].color, fs);
+    }
+    ctx.textBaseline = 'alphabetic';
+  }
+  yieldBadge(x, y, label, color, worked, pinned, ownerCol, fs) {
+    const ctx = this.ctx;
+    ctx.font = `bold ${fs}px sans-serif`;
+    const w = Math.max(fs * 1.5, ctx.measureText(label).width + fs * 0.7), h = fs * 1.25;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x - w / 2, y - h / 2, w, h, h / 2); else ctx.rect(x - w / 2, y - h / 2, w, h);
+    ctx.fillStyle = worked ? 'rgba(12,18,26,0.92)' : 'rgba(12,18,26,0.45)';
+    ctx.fill();
+    ctx.lineWidth = worked ? 2 : 1;
+    ctx.strokeStyle = worked ? ownerCol : 'rgba(255,255,255,0.35)';
+    ctx.stroke();
+    ctx.fillStyle = worked ? color : 'rgba(220,220,220,0.55)';
+    ctx.fillText(label, x, y + 0.5);
+    if (worked) { // a citizen: small head above the badge
+      ctx.beginPath(); ctx.arc(x - w / 2 + 1, y - h / 2 + 1, fs * 0.28, 0, Math.PI * 2);
+      ctx.fillStyle = ownerCol; ctx.fill(); ctx.strokeStyle = '#111'; ctx.lineWidth = 1; ctx.stroke();
+    }
+    if (pinned) { // placed by hand: a white pin on the right
+      const px = x + w / 2, py = y - h / 2;
+      ctx.beginPath(); ctx.arc(px, py, fs * 0.26, 0, Math.PI * 2); ctx.fillStyle = '#fff'; ctx.fill();
+      ctx.strokeStyle = '#c03030'; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(px, py + fs * 0.26); ctx.lineTo(px, py + fs * 0.6); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
     }
   }
 
