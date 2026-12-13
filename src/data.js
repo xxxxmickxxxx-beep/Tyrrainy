@@ -158,6 +158,13 @@ export const BARE_YIELD = {
 };
 // Jobs economy: tile buildings that use a good each turn for a higher yield. With the wanted good
 // they get the full boost; with a substitute half of it; with neither they yield as if without it.
+// Jobs economy: whether a tile can feed growth. A citizen eats 1, so a tile only feeds growth if it gives 2 food
+// or more, bare (plains, a river) or once farmed (plains and steppe), or holds fish.
+export function feedsGrowth(tl) {
+  if (!tl || tl.t === 'mountain') return false;
+  const f = (BARE_YIELD[tl.t]?.food || 0) + (tl.river && !TERRAIN[tl.t].water ? 1 : 0);
+  return f >= 2 || tl.t === 'plains' || tl.t === 'steppe' || tl.res === 'fish' || tl.res === 'whales';
+}
 export const TILE_INPUTS = {
   bigfarm: { want: 'planks', subs: ['timber', 'stone'], food: 2 },
   mine: { want: 'planks', subs: ['timber'], good: 1 },

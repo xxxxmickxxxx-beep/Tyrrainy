@@ -60,7 +60,7 @@ export class Game {
     g.winner = null;
     g.players = [];
     const nPlayers = opts.players || 4;
-    const starts = pickStarts(map, nPlayers, g.seed, (i) => g.specialtyAt(i), g.wrap);
+    const starts = pickStarts(map, nPlayers, g.seed, (i) => g.specialtyAt(i), g.wrap, g.settings.economy === 'jobs' ? 5 : 0);
     const usedNames = new Set();
     for (let p = 0; p < starts.length; p++) {
       const idx = starts[p];

@@ -300,6 +300,13 @@ const BARE_YIELD = {
 };
 // Jobs economy: tile buildings that use a good each turn for a higher yield. With the wanted good
 // they get the full boost; with a substitute half of it; with neither they yield as if without it.
+// Jobs economy: whether a tile can feed growth. A citizen eats 1, so a tile only feeds growth if it gives 2 food
+// or more, bare (plains, a river) or once farmed (plains and steppe), or holds fish.
+function feedsGrowth(tl) {
+  if (!tl || tl.t === 'mountain') return false;
+  const f = (BARE_YIELD[tl.t]?.food || 0) + (tl.river && !TERRAIN[tl.t].water ? 1 : 0);
+  return f >= 2 || tl.t === 'plains' || tl.t === 'steppe' || tl.res === 'fish' || tl.res === 'whales';
+}
 const TILE_INPUTS = {
   bigfarm: { want: 'planks', subs: ['timber', 'stone'], food: 2 },
   mine: { want: 'planks', subs: ['timber'], good: 1 },
@@ -899,7 +906,9 @@ function generateMap(W, H, seed, type = 'continents', wrap = false) {
 }
 
 // Choose spread-out start tiles with as much biome variety as possible.
-function pickStarts(map, count, seed, specialtyOf, wrap = false) {
+// minFood (jobs economy only): a start needs at least this many tiles within 2 that can feed growth, so no
+// tribe begins where it would starve or never grow; when too few places qualify the rule relaxes step by step.
+function pickStarts(map, count, seed, specialtyOf, wrap = false, minFood = 0) {
   const rng = makeRng(seed + ':starts');
   const { W, H, tiles } = map;
   // land connectivity: component sizes
@@ -932,6 +941,24 @@ function pickStarts(map, count, seed, specialtyOf, wrap = false) {
     cand.push(i);
   }
   rng.shuffle(cand);
+  if (minFood > 0) {
+    const ring2 = (i) => { // tiles within 2 of i
+      const out = new Set([i]);
+      let edge = [i];
+      for (let d = 0; d < 2; d++) {
+        const nx = [];
+        for (const e of edge) for (const [nc, nr] of neighborsOf(e % W, (e / W) | 0, W, H, wrap)) { const ni = nr * W + nc; if (!out.has(ni)) { out.add(ni); nx.push(ni); } }
+        edge = nx;
+      }
+      out.delete(i);
+      return out;
+    };
+    const food = new Map(cand.map(i => [i, [...ring2(i)].filter(t => feedsGrowth(tiles[t])).length]));
+    for (let need = minFood; need > 0; need--) {
+      const ok = cand.filter(i => food.get(i) >= need);
+      if (ok.length >= count * 6) { cand.length = 0; cand.push(...ok); break; }
+    }
+  }
   const starts = [];
   const usedSpec = new Set();
   for (let p = 0; p < count; p++) {
@@ -2594,10 +2621,18 @@ const FOCUS = {
 };
 const CENTER_FOOD = 3; // the city's own tile feeds three citizens
 const STARVE_TURNS = 3; // turns of hunger before a citizen is lost
+const GROWTH_CAP = { base: 2, comfort: 2, luxury: 2, focus: 2 }; // food per turn a city can put into growth
 
 const jobsMethods = {
   jobsOn() { return this.settings?.economy === 'jobs'; },
   // Each level costs more food than the last, so cities keep growing but slow down.
+  // The most food a city can put into growth each turn: 2, +2 when its comforts are met and +2 when its luxuries
+  // are (a tier it doesn't want yet counts as met), +2 on Growth focus. Food past this goes to the stockpile.
+  growthCap(c) {
+    const B = c.basket || {};
+    const fill = (t) => B[t] ?? 1;
+    return Math.round(GROWTH_CAP.base + GROWTH_CAP.comfort * fill('comfort') + GROWTH_CAP.luxury * fill('luxury') + (c.focus === 'growth' ? GROWTH_CAP.focus : 0));
+  },
   growthNeed(c) { return Math.round(1 + c.level + 0.75 * c.level * c.level); },
   // ---- what a worked tile yields: { food, prod, good, n }. A bare tile gives its terrain's
   // small yield; an improvement keeps the tile's labor and adds food or a good. A food
@@ -2874,9 +2909,15 @@ const jobsMethods = {
       if (s > 0) {
         // a third of the surplus goes to the stockpile (half while the army is going hungry)
         const share = c.focus === 'growth' ? 0 : c.focus === 'goods' || this.players[pid].armyHunger ? 2 : 3;
-        const ex = conn.has(c.id) && share ? Math.floor(s / share) : 0;
+        let ex = conn.has(c.id) && share ? Math.floor(s / share) : 0;
+        // only so much food turns into people: past the growth cap (set by how well the city's needs are met)
+        // the rest goes to the stockpile, or spoils in a city cut off from it
+        const cap = this.growthCap(c);
+        const over = Math.max(0, s - ex - cap);
+        if (over && conn.has(c.id)) ex += over;
+        c.spoiled = conn.has(c.id) ? 0 : over;
         st.food += ex; exported += ex; c.exported = ex;
-        c.food = (c.food || 0) + s - ex;
+        c.food = (c.food || 0) + Math.min(s - ex, cap);
       } else if (s < 0) need.push([c, -s]);
     }
     for (const [c, d] of need) {
@@ -3016,7 +3057,7 @@ class Game {
     g.winner = null;
     g.players = [];
     const nPlayers = opts.players || 4;
-    const starts = pickStarts(map, nPlayers, g.seed, (i) => g.specialtyAt(i), g.wrap);
+    const starts = pickStarts(map, nPlayers, g.seed, (i) => g.specialtyAt(i), g.wrap, g.settings.economy === 'jobs' ? 5 : 0);
     const usedNames = new Set();
     for (let p = 0; p < starts.length; p++) {
       const idx = starts[p];
@@ -5358,6 +5399,11 @@ function siteScore(g, pid, i) {
   const kd = g.kinDist(pid, spec);
   s += [4, 2.5, 0.5, -1.5][Math.min(3, kd)];
   for (const c of g.cities) if (c.owner !== pid && g.dist(c.idx, i) <= 4) s -= 4;
+  if (g.jobsOn()) { // jobs: a city needs land that feeds growth; a site with almost none would never grow
+    const food = g.within(i, 2).filter(t => t !== i && (g.tiles[t].owner < 0 || g.tiles[t].owner === pid) && feedsGrowth(g.tiles[t])).length;
+    if (food < 2) return -Infinity;
+    s += 0.4 * Math.min(food, 8);
+  }
   return s;
 }
 
@@ -5695,7 +5741,9 @@ function spend(g, pid, prof) {
 
     // a) defend threatened cities
     for (const c of cities) {
-      if (enemiesNear(g, pid, c.idx, 3) > 0 && !g.unitAt(c.idx) && capLeft > 0 && milLeft > -2) {
+      // jobs: a soldier the army can't feed is trained only as a last-ditch defense, with enemies next to the city
+      const lastDitch = enemiesNear(g, pid, c.idx, 1) > 0;
+      if (enemiesNear(g, pid, c.idx, 3) > 0 && !g.unitAt(c.idx) && capLeft > 0 && (g.jobsOn() ? milLeft > 0 || lastDitch : milLeft > -2)) {
         const k = bestMilitary(g, c, pl.gold);
         if (k && g.train(c, k).ok) { acted = true; break; }
       }
@@ -7368,14 +7416,19 @@ function citizensBlock(c, canAct) {
   const j = game.jobs(c);
   const made = game.cityFood(c), use = game.foodUse(c), s = made - use;
   const need = game.growthNeed(c), have = Math.floor(c.food || 0);
-  const ex = s > 0 && game.isConnected(c) ? (c.focus === 'growth' ? 0 : Math.floor(s / (c.focus === 'goods' ? 2 : 3))) : 0;
-  const grow = s - ex;
+  let ex = s > 0 && game.isConnected(c) ? (c.focus === 'growth' ? 0 : Math.floor(s / (c.focus === 'goods' ? 2 : 3))) : 0;
+  const cap = game.growthCap(c), over = Math.max(0, s - ex - cap);
+  if (game.isConnected(c)) ex += over;
+  const grow = Math.min(s - ex, cap);
   let h = `<h4>Citizens</h4>`;
   let foodTxt = `makes ${made}, eats ${use}: `;
   if (s > 0) foodTxt += `<b style="color:#7ddc6a">+${s}</b>${ex ? ` (${ex} to the stockpile)` : ''}`;
   else if (s < 0) foodTxt += `<b style="color:#ff9a60">${s}</b> drawn from the stockpile`;
   else foodTxt += `<span class="dim">no surplus</span>`;
   h += `<div class="row"><span>Food</span><span>${foodTxt}</span></div>`;
+  const B = c.basket || {}, pc = (t) => B[t] == null ? 'not wanted yet' : `${Math.round(B[t] * 100)}% met`;
+  h += `<div class="row"><span>Growth cap</span><span><b>${Math.round(cap * 10) / 10}</b> food/turn <span class="dim">(2, +2 × comforts ${pc('comfort')}, +2 × luxuries ${pc('luxury')}${c.focus === 'growth' ? ', +2 growth focus' : ''})</span></span></div>`;
+  if (over && !game.isConnected(c)) h += `<div class="desc" style="color:#ff9a60">${over} food a turn spoils: the city is cut off from the stockpile.</div>`;
   const turns = grow > 0 ? Math.ceil((need - have) / grow) : null;
   const pct = Math.min(100, Math.round(have / need * 100));
   h += `<div class="row"><span>Growth</span><span>${have}/${need} food${turns ? ` · level ${c.level + 1} in ${turns} turn${turns > 1 ? 's' : ''}` : c.hunger > 0.3 ? ' · <b style="color:#ff7050">starving: not growing</b>' : ' · <span class="dim">not growing</span>'}</span></div>`;
@@ -8326,7 +8379,7 @@ function showHelp() {
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
   <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
-  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is 2, +2 when the city's comforts are met and +2 when its luxuries are (+2 on Growth focus); food past it goes to the national stockpile. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
   <li>Your unit cap is the sum of (city level + 1). ${game?.jobsOn?.() ? 'In the jobs economy units cost no gold: they eat food (see above).' : 'Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.'}</li></ul>
   <h3>Labor</h3>

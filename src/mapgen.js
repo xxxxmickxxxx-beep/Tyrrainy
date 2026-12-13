@@ -1,7 +1,7 @@
 // Procedural world generation: elevation, climate, biomes, rivers, resources.
 import { makeRng, makeNoise } from './rng.js';
 import { neighborsOf, hexDist } from './hex.js';
-import { TERRAIN } from './data.js';
+import { TERRAIN, feedsGrowth } from './data.js';
 
 export const MAP_SIZES = {
   tiny:   { W: 22, H: 16, label: 'Tiny (22×16)' },
@@ -219,7 +219,9 @@ export function generateMap(W, H, seed, type = 'continents', wrap = false) {
 }
 
 // Choose spread-out start tiles with as much biome variety as possible.
-export function pickStarts(map, count, seed, specialtyOf, wrap = false) {
+// minFood (jobs economy only): a start needs at least this many tiles within 2 that can feed growth, so no
+// tribe begins where it would starve or never grow; when too few places qualify the rule relaxes step by step.
+export function pickStarts(map, count, seed, specialtyOf, wrap = false, minFood = 0) {
   const rng = makeRng(seed + ':starts');
   const { W, H, tiles } = map;
   // land connectivity: component sizes
@@ -252,6 +254,24 @@ export function pickStarts(map, count, seed, specialtyOf, wrap = false) {
     cand.push(i);
   }
   rng.shuffle(cand);
+  if (minFood > 0) {
+    const ring2 = (i) => { // tiles within 2 of i
+      const out = new Set([i]);
+      let edge = [i];
+      for (let d = 0; d < 2; d++) {
+        const nx = [];
+        for (const e of edge) for (const [nc, nr] of neighborsOf(e % W, (e / W) | 0, W, H, wrap)) { const ni = nr * W + nc; if (!out.has(ni)) { out.add(ni); nx.push(ni); } }
+        edge = nx;
+      }
+      out.delete(i);
+      return out;
+    };
+    const food = new Map(cand.map(i => [i, [...ring2(i)].filter(t => feedsGrowth(tiles[t])).length]));
+    for (let need = minFood; need > 0; need--) {
+      const ok = cand.filter(i => food.get(i) >= need);
+      if (ok.length >= count * 6) { cand.length = 0; cand.push(...ok); break; }
+    }
+  }
   const starts = [];
   const usedSpec = new Set();
   for (let p = 0; p < count; p++) {

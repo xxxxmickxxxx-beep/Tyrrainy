@@ -32,10 +32,18 @@ export const FOCUS = {
 };
 export const CENTER_FOOD = 3; // the city's own tile feeds three citizens
 export const STARVE_TURNS = 3; // turns of hunger before a citizen is lost
+export const GROWTH_CAP = { base: 2, comfort: 2, luxury: 2, focus: 2 }; // food per turn a city can put into growth
 
 export const jobsMethods = {
   jobsOn() { return this.settings?.economy === 'jobs'; },
   // Each level costs more food than the last, so cities keep growing but slow down.
+  // The most food a city can put into growth each turn: 2, +2 when its comforts are met and +2 when its luxuries
+  // are (a tier it doesn't want yet counts as met), +2 on Growth focus. Food past this goes to the stockpile.
+  growthCap(c) {
+    const B = c.basket || {};
+    const fill = (t) => B[t] ?? 1;
+    return Math.round(GROWTH_CAP.base + GROWTH_CAP.comfort * fill('comfort') + GROWTH_CAP.luxury * fill('luxury') + (c.focus === 'growth' ? GROWTH_CAP.focus : 0));
+  },
   growthNeed(c) { return Math.round(1 + c.level + 0.75 * c.level * c.level); },
   // ---- what a worked tile yields: { food, prod, good, n }. A bare tile gives its terrain's
   // small yield; an improvement keeps the tile's labor and adds food or a good. A food
@@ -312,9 +320,15 @@ export const jobsMethods = {
       if (s > 0) {
         // a third of the surplus goes to the stockpile (half while the army is going hungry)
         const share = c.focus === 'growth' ? 0 : c.focus === 'goods' || this.players[pid].armyHunger ? 2 : 3;
-        const ex = conn.has(c.id) && share ? Math.floor(s / share) : 0;
+        let ex = conn.has(c.id) && share ? Math.floor(s / share) : 0;
+        // only so much food turns into people: past the growth cap (set by how well the city's needs are met)
+        // the rest goes to the stockpile, or spoils in a city cut off from it
+        const cap = this.growthCap(c);
+        const over = Math.max(0, s - ex - cap);
+        if (over && conn.has(c.id)) ex += over;
+        c.spoiled = conn.has(c.id) ? 0 : over;
         st.food += ex; exported += ex; c.exported = ex;
-        c.food = (c.food || 0) + s - ex;
+        c.food = (c.food || 0) + Math.min(s - ex, cap);
       } else if (s < 0) need.push([c, -s]);
     }
     for (const [c, d] of need) {

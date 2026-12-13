@@ -1,5 +1,5 @@
 // Computer opponents. Greedy heuristics, fast enough for 8 tribes on huge maps.
-import { UNITS, TECHS, IMPROVEMENTS, BUILDINGS, WONDERS, KIN_DIST, TERRAIN, SPECIALTY, impYield, INPUT_GOODS, RECIPES, GROUPS, GOOD_DOUBLER } from './data.js';
+import { UNITS, TECHS, IMPROVEMENTS, BUILDINGS, WONDERS, KIN_DIST, TERRAIN, SPECIALTY, impYield, INPUT_GOODS, RECIPES, GROUPS, GOOD_DOUBLER, feedsGrowth } from './data.js';
 import { SLOTS } from './jobs.js';
 import { REVOLT_AT } from './game.js';
 import { SUBSIDIES, GRAND } from './data.js';
@@ -436,6 +436,11 @@ function siteScore(g, pid, i) {
   const kd = g.kinDist(pid, spec);
   s += [4, 2.5, 0.5, -1.5][Math.min(3, kd)];
   for (const c of g.cities) if (c.owner !== pid && g.dist(c.idx, i) <= 4) s -= 4;
+  if (g.jobsOn()) { // jobs: a city needs land that feeds growth; a site with almost none would never grow
+    const food = g.within(i, 2).filter(t => t !== i && (g.tiles[t].owner < 0 || g.tiles[t].owner === pid) && feedsGrowth(g.tiles[t])).length;
+    if (food < 2) return -Infinity;
+    s += 0.4 * Math.min(food, 8);
+  }
   return s;
 }
 
@@ -773,7 +778,9 @@ function spend(g, pid, prof) {
 
     // a) defend threatened cities
     for (const c of cities) {
-      if (enemiesNear(g, pid, c.idx, 3) > 0 && !g.unitAt(c.idx) && capLeft > 0 && milLeft > -2) {
+      // jobs: a soldier the army can't feed is trained only as a last-ditch defense, with enemies next to the city
+      const lastDitch = enemiesNear(g, pid, c.idx, 1) > 0;
+      if (enemiesNear(g, pid, c.idx, 3) > 0 && !g.unitAt(c.idx) && capLeft > 0 && (g.jobsOn() ? milLeft > 0 || lastDitch : milLeft > -2)) {
         const k = bestMilitary(g, c, pl.gold);
         if (k && g.train(c, k).ok) { acted = true; break; }
       }
