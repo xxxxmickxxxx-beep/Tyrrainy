@@ -3,7 +3,7 @@ import { neighborsOf, hexDist } from './hex.js';
 import { makeRng } from './rng.js';
 import {
   TERRAIN, SPECIALTY, KIN_DIST, AFFINITY, UNITS, EMBARKED, IMPROVEMENTS,
-  BUILDINGS, WONDERS, TECHS, TEMPERAMENTS, resMatches, UPGRADES, TRIBE_PALETTE, SUBSIDIES, SENSITIVITY, FOREIGN_PEOPLE_SENSITIVITY, techCost, TERRAIN_TO_SPECIALTY, TRIBE_NAMES, CITY_NAMES, PLAYER_COLORS,
+  BUILDINGS, WONDERS, TECHS, TEMPERAMENTS, resMatches, UPGRADES, TRIBE_PALETTE, SUBSIDIES, SENSITIVITY, FOREIGN_PEOPLE_SENSITIVITY, techCost, TERRAIN_TO_SPECIALTY, TRIBE_NAMES, CITY_NAMES, PLAYER_COLORS, STRATEGIC, BASKET,
 } from './data.js';
 import { generateMap, pickStarts, MAP_SIZES } from './mapgen.js';
 import { diplomacyMethods } from './diplomacy.js';
@@ -22,6 +22,8 @@ export const KNOWLEDGE_PRICE = 2.2;
 export const TAX_PER_LEVEL = 0.4; // phase 3: gold is liquidity now, not the engine of everything
 export const HURRY_GOLD = 3; // gold per missing labor point // tech cost multiplier, calibrated to the old gold-based pace
 export const RIOT_AT = 6;        // no training or construction
+export const LOSS_UNREST = { comfort: 5, luxury: 4 }; // most unrest from losing all of a tier people were used to
+export const SPRAWL_PER = { comfort: 1, luxury: 2 }; // extra cities held easily per basket good fully supplied
 export const INSURRECTION_AT = 9; // rebel partisans may appear
 
 export function rollTemper(rng, key) {
@@ -403,6 +405,8 @@ export class Game {
     let r = 2 + (this.jobsOn() ? this.laborers(city) + this.tileLabor(city) : city.level) + (city.capital ? 1 : 0);
     if (city.buildings.includes(SPECIALTY[city.specialty].building)) r += 1;
     if (city.hunger > 0.3) r = Math.ceil(r / 2);
+    const lost = this.unrestLoss?.(city) || 0;
+    if (lost) r = Math.max(1, Math.round(r * (1 - lost)));
     return r;
   }
   laborCap(city) { return 4 * this.laborRate(city); }
@@ -469,8 +473,9 @@ export class Game {
     // generic pressures are felt more keenly the more foreign the ruler is to the city
     const generic = [];
     const n = this.cities.filter(c => c.owner === pid).length;
-    const size = Math.floor(Math.max(0, n - 4) / 2);
-    if (size) generic.push(['Sprawling realm (' + n + ' cities)', size]);
+    const free = this.sprawlFree(pid);
+    const size = Math.floor(Math.max(0, n - free) / 2);
+    if (size) generic.push(['Sprawling realm (' + n + ' cities' + (free > 4 ? `, ${free} held easily thanks to its goods` : '') + ')', size]);
     const aff = this.affinity(city);
     if (city.capturedTurn != null && this.turn - city.capturedTurn < 15) generic.push(['Recently conquered', 2]);
     if (this.occupation(city).occupied > 0) generic.push(['Enemies in our lands', 1]);
@@ -488,10 +493,20 @@ export class Game {
     if (aff >= 2) pressure.push([AFFINITY[aff].name, aff - 1]);
     if (city.riotUntil != null && this.turn <= city.riotUntil) pressure.push(['Festival riot', 2]);
     if (city.hunger > 0) pressure.push(['Hunger', Math.ceil(2 * city.hunger)]);
+    if (this.jobsOn?.() && pl.armyHunger && this.units.some(u => u.owner === pid && !UNITS[u.type].traits?.includes('settler') && this.dist(u.idx, city.idx) <= 1)) pressure.push(['Hungry soldiers', 1]);
     const B = this.jobsOn?.() ? city.basket : null;
     if (B) {
       // jobs economy: comforts unmet press on the city; luxuries calm it
       if (B.comfort != null && B.comfort < 1) pressure.push(['Short of comforts (' + this.basketText(city, 'comfort') + ')', Math.ceil(2 * (1 - B.comfort) - 1e-9)]);
+      // losing what people were used to hurts more than never having it, until they get used to less
+      const U = city.usedTo || {};
+      for (const [t, w, name] of [['comfort', LOSS_UNREST.comfort, 'comforts'], ['luxury', LOSS_UNREST.luxury, 'luxuries']]) {
+        const lost = B[t] != null && U[t] != null ? Math.round(w * Math.max(0, U[t] - B[t])) : 0;
+        if (lost) pressure.push([`Lost ${name} they were used to`, lost]);
+      }
+      // goods the city makes and wants, taken elsewhere while it goes short
+      const ex = city.extracted || [];
+      if (ex.length) pressure.push([`Their own ${ex.map(k => STRATEGIC[k].name.toLowerCase()).join(', ')} sent elsewhere`, Math.min(2, ex.length)]);
     } else if (city.level >= 6 && !(city.lux?.length)) pressure.push(['Wants luxuries', 1]);
     if (city.capital) calm.push(['Capital', 3]);
     if (aff === 0) calm.push(['Homeland', 1]);
@@ -520,6 +535,13 @@ export class Game {
     return { ok: true };
   }
   rioting(city) { return (city.unrest || 0) >= RIOT_AT; }
+  // Cities a realm holds before sprawl unrest starts: 4, and under the jobs economy +1 for each comfort and
+  // +2 for each luxury it keeps its cities fully supplied with. A realm in decline loses this at once.
+  sprawlFree(pid) {
+    if (!this.jobsOn?.()) return 4;
+    const r = this.players[pid]?.basketRatio || {};
+    return 4 + BASKET.reduce((a, b) => a + (r[b.good] >= 0.95 ? SPRAWL_PER[b.tier] : 0), 0);
+  }
   moodState(city) {
     const u = city.unrest || 0;
     if (u >= INSURRECTION_AT) return 'insurrection';
@@ -907,6 +929,7 @@ export class Game {
     let supplierW = 0;
     if (this.suppliersOf) for (const s of this.suppliersOf(pid)) if (s !== target && this.atWar(target, s)) supplierW += 0.5;
     supplierW = Math.min(1, supplierW);
+    const needW = this.needW(pid, target);
     let w;
     if (leader >= 0 && leader !== pid && target === leader) {
       w = 1 + grudge + threatW + 3 * C;
@@ -918,7 +941,25 @@ export class Game {
     }
     // gifts buy goodwill (favour fades over time)
     const favor = Math.min(1.2, (T.favor?.[target] || 0) / 50);
-    return Math.max(0.1, w + supplierW - favor);
+    return Math.max(0.1, w + supplierW + needW - favor);
+  }
+  // Jobs economy: a realm short of a good its cities want (5+ turns) eyes the tribes that have it, more the
+  // longer the shortage lasts, unless it already trades with them; a refused demand adds to it.
+  needW(pid, target) {
+    if (!this.jobsOn?.()) return 0;
+    const pl = this.players[pid];
+    let w = 0;
+    if (!this.routeBetween?.(pid, target)) for (const k of this.shortGoods(pid)) if (this.holdsGood(target, k)) w += Math.min(0.6, (pl.shortTurns[k] || 0) / 30);
+    if (this.turn - (pl.extortRefused?.[target] ?? -99) < 30) w += 0.5;
+    return Math.min(1.2, w);
+  }
+  shortGoods(pid) { return Object.entries(this.players[pid].shortTurns || {}).filter(([, t]) => t >= 5).map(([k]) => k); }
+  holdsGood(pid, k) { const pl = this.players[pid]; return !!pl?.alive && ((pl.lastProd?.[k] || 0) + (pl.lastMade?.[k] || 0) > 0 || this.surplus(pid, k) > 0); }
+  // a tribe's strength with its allies, vassals and overlord (for extortion)
+  alliancePower(pid) {
+    let p = this.power(pid);
+    for (const o of this.contenders()) if (o.id !== pid && this.allied(pid, o.id)) p += this.power(o.id);
+    return p;
   }
   coalitionMembers() {
     const live = new Set(this.contenders().map(p => p.id));
@@ -1476,7 +1517,7 @@ export class Game {
         this.addLog(`${pl.name} found survivors in the ruins: they settle in ${c.name} (+1 citizen)`, pl.id, u.idx); return;
       }
       const st = this.stock(u.owner), f = 4 + this.rng.int(5);
-      st.food = Math.min(this.stockCap(u.owner), st.food + f);
+      st.food = Math.min(this.stockCap(u.owner, 'food') + f, st.food + f);
       this.addLog(`${pl.name} found old grain stores in the ruins: +${f} food`, pl.id, u.idx); return;
     }
     const g = 6 + this.rng.int(8);
@@ -1888,6 +1929,7 @@ export class Game {
     }
     if (wrapped || next <= this.current) {
       this.tradeTick();
+      this.levyTick();
       this.vassalTick();
       this.recordHistory();
       for (const p of this.players) if (p.alive) this.bumpPeak(p.id);

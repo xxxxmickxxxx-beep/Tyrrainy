@@ -30,6 +30,7 @@ g.listeners.push((t, d) => {
   if (t === 'eliminated') ev('eliminated', `${d?.name} was eliminated`);
   if (t === 'razed') ev('razed', `${d?.name || 'A city'} was razed`);
   if (t === 'log' && /starved/.test(d.msg)) ev('starve', d.msg);
+  if (t === 'log' && /agrees to hand|refuses .*demands/.test(d.msg)) ev('extort', d.msg);
 });
 
 function sampleTurn() {
@@ -79,6 +80,10 @@ function sampleTurn() {
       vassal: g.isVassal(p.id) ? 1 : 0,
       armyFood: g.armyFood(p.id), armyHunger: p.armyHunger || 0, deserted: p.deserted || 0,
       tileUse: p.lastTileUse || {}, ...fedCounts(cs),
+      unrest: cs.length ? +(cs.reduce((a, c) => a + (c.unrest || 0), 0) / cs.length).toFixed(2) : 0,
+      lossUnrest: cs.reduce((a, c) => a + g.unrest(c).pressure.filter(x => /^Lost |sent elsewhere/.test(x[0])).reduce((s, x) => s + x[1], 0), 0),
+      sprawlFree: g.sprawlFree?.(p.id) ?? 4, foodSold: p.lastFoodSold || 0, foodSpoiled: p.lastFoodSpoiled || 0,
+      short: g.shortGoods?.(p.id) || [], paying: (g.levies || []).filter(l => l.from === p.id).length, receiving: (g.levies || []).filter(l => l.to === p.id).length,
     });
   }
   row.trade = (g.routes || []).reduce((a, r) => a + Object.values(r.last?.ab || {}).reduce((x, y) => x + y, 0) + Object.values(r.last?.ba || {}).reduce((x, y) => x + y, 0), 0);

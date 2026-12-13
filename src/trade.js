@@ -159,7 +159,7 @@ export const tradeMethods = {
           this.stock(from)[k] -= n;
           const raider = this.raiderOn(p.path, from, to);
           if (raider) {
-            const st = this.stock(raider.owner), capR = this.stockCap(raider.owner);
+            const st = this.stock(raider.owner), capR = this.stockCap(raider.owner, k);
             st[k] = Math.min(capR, st[k] + n);
             r.last.raided = raider.owner;
             this.addLog(`${this.players[raider.owner].name} raiders seize ${n} ${STRATEGIC[k].name.toLowerCase()} bound for ${this.players[to].name}!`, raider.owner, raider.idx);
@@ -168,7 +168,7 @@ export const tradeMethods = {
             continue;
           }
           const st = this.stock(to);
-          st[k] = Math.min(this.stockCap(to), st[k] + n);
+          st[k] = Math.min(this.stockCap(to, k), st[k] + n);
           this.players[to].gold -= n * unitPrice;
           this.players[from].gold += n * PRICE[k];
           r.last.gold[to] -= n * unitPrice; r.last.gold[from] += n * PRICE[k];

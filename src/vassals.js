@@ -90,7 +90,7 @@ export const vassalMethods = {
       this.setRelation(sv, o, 'vassal', { ...old, vassal: sv, overlord: o, since: this.turn });
     }
     const st = this.stock(o), vs = this.stock(v);
-    for (const k of GOOD_KEYS) st[k] = Math.min(this.stockCap(o), st[k] + vs[k]);
+    for (const k of GOOD_KEYS) st[k] = Math.min(this.stockCap(o, k), st[k] + vs[k]);
     this.players[o].gold += V.gold;
     V.alive = false; V.fell = this.turn; V.absorbedBy = o;
     this.routes = (this.routes || []).filter(r => r.a !== v && r.b !== v);
@@ -162,7 +162,7 @@ export const vassalMethods = {
         this.stock(r.vassal)[k] -= n;
         const raider = this.raiderOn(p.path, r.vassal, r.overlord);
         const to = raider ? raider.owner : r.overlord;
-        this.stock(to)[k] = Math.min(this.stockCap(to), this.stock(to)[k] + n);
+        this.stock(to)[k] = Math.min(this.stockCap(to, k), this.stock(to)[k] + n);
         if (raider) { r.lastTribute.raided = raider.owner; this.addLog(`${this.players[raider.owner].name} raiders seize tribute bound for ${this.players[r.overlord].name}.`, raider.owner, raider.idx); }
         else r.lastTribute.goods[k] = (r.lastTribute.goods[k] || 0) + n;
       }

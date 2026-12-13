@@ -1,9 +1,11 @@
 // Strategic goods: production at deposits, a capped national stockpile, connectivity to the
 // capital, and hard requirements for advanced units and buildings. Mixed into Game.prototype.
 import { TERRAIN, STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, UNITS, RECIPES, INPUT_GOODS, LUXURIES, GROUPS, GOOD_TECH, goodName, impYield, BASKET, basketWant, TILE_INPUTS } from './data.js';
+import { PRICE } from './trade.js';
 
 export const CITY_GOOD_CAP = 2; // per good per city, before its specialty building doubles it
-export const SUPPLY_PER = 4; // each 4 units needing a good consume 1 of it per turn
+export const SUPPLY_PER = 4;
+export const USED_TO_TURNS = 20; // how long cities take to get used to more, or less, of their goods // each 4 units needing a good consume 1 of it per turn
 
 export const economyMethods = {
   stock(pid) {
@@ -12,7 +14,33 @@ export const economyMethods = {
     for (const k of GOOD_KEYS) if (pl.stock[k] == null) pl.stock[k] = 0;
     return pl.stock;
   },
-  stockCap(pid) { return 8 + 2 * this.cities.filter(c => c.owner === pid).length; },
+  // share of a city's labor and goods lost to unrest (jobs economy): 10% per point of unrest above 2, at most 60%
+  unrestLoss(c) { return this.jobsOn?.() ? Math.min(0.6, 0.1 * Math.max(0, (c.unrest || 0) - 2)) : 0; },
+  stockCap(pid, k) { return k === 'food' && this.jobsOn?.() ? this.foodCap(pid) : 8 + 2 * this.cities.filter(c => c.owner === pid).length; },
+  // jobs economy: the stockpile keeps one turn's worth of surplus food (at least 4), +5 for each Granary
+  foodCap(pid) {
+    const gran = this.cities.filter(c => c.owner === pid && c.buildings.includes('granary')).length;
+    return Math.max(4, this.players[pid].lastFoodExport || 0) + 5 * gran;
+  },
+  // jobs economy: food past the cap is sold along trade routes to partners short of it (up to the
+  // route's capacity, at the food price, no tolls); what no one buys spoils. Returns what was left.
+  sellFood(pid, n) {
+    const pl = this.players[pid];
+    pl.lastFoodSold = 0;
+    for (const r of this.routesOf?.(pid) || []) {
+      if (n <= 0) break;
+      const to = r.a === pid ? r.b : r.a;
+      if (!r.path || this.atWar(pid, to) || !this.players[to]?.alive) continue;
+      const price = PRICE.food;
+      const k = Math.min(n, this.routeCap(), this.deficit(to, 'food'), Math.floor(this.players[to].gold / price));
+      if (k <= 0) continue;
+      n -= k; pl.lastFoodSold += k;
+      this.stock(to).food += k;
+      this.players[to].gold -= k * price; pl.gold += k * price;
+      r.foodSold = (r.foodSold || {}); r.foodSold[pid] = { turn: this.turn, n: k };
+    }
+    return n;
+  },
   // Ongoing supply for armies: units that needed a good to train keep consuming it.
   supplyNeed(pid) {
     const n = {};
@@ -117,6 +145,19 @@ export const economyMethods = {
     const was = pl.unsupplied || {};
     pl.unsupplied = {};
     for (const k of GOOD_KEYS) st[k] += prod[k];
+    // jobs economy: restless cities work less, so a shock that stirs unrest also cuts output
+    if (this.jobsOn?.()) {
+      const conn = this.connectedCities(pid), carry = (pl.unrestLoss ||= {});
+      for (const c of this.cities) {
+        const f = c.owner === pid && conn.has(c.id) ? this.unrestLoss(c) : 0;
+        if (f) for (const [k, n] of Object.entries(this.cityProduction(c))) carry[k] = (carry[k] || 0) + n * f;
+      }
+      for (const k of Object.keys(carry)) {
+        const whole = Math.min(st[k], Math.floor(carry[k] + 1e-9));
+        st[k] -= whole; prod[k] -= whole; carry[k] -= whole;
+        if (carry[k] < 1e-9) delete carry[k];
+      }
+    }
     // processing: workshops in connected cities turn inputs into products
     const made = this.process(pid);
     // group needs (e.g. metal) draw on their members in order: iron first, then bronze
@@ -137,7 +178,16 @@ export const economyMethods = {
     if (this.jobsOn?.()) this.feedArmy(pid, was);
     const lux = this.jobsOn?.() ? this.supplyBaskets(pid) : this.supplyLuxuries(pid);
     let lost = 0;
-    for (const k of GOOD_KEYS) { if (st[k] > cap) lost += st[k] - cap; st[k] = Math.min(cap, st[k]); }
+    if (this.jobsOn?.()) pl.lastFoodSold = 0;
+    for (const k of GOOD_KEYS) {
+      const ck = this.stockCap(pid, k);
+      if (st[k] <= ck) continue;
+      let over = st[k] - ck;
+      st[k] = ck;
+      if (k === 'food' && this.jobsOn?.()) over = this.sellFood(pid, over);
+      lost += over;
+      if (k === 'food') pl.lastFoodSpoiled = over;
+    }
     pl.lastOverflow = lost;
     pl.lastProd = prod;
     pl.lastMade = made;
@@ -207,7 +257,8 @@ export const economyMethods = {
   armyRoom(pid) {
     const pl = this.players[pid], st = this.stock(pid);
     const net = (pl.lastFoodExport || 0) - (pl.lastEaten || 0) - this.armyFood(pid);
-    return Math.floor(2 * net + st.food / 10);
+    // each spare food feeds 2 soldiers, but the realm keeps half its spare food for reserve and trade
+    return Math.floor(net + st.food / 10);
   },
   feedArmy(pid, was = {}) {
     const st = this.stock(pid), pl = this.players[pid];
@@ -314,8 +365,28 @@ export const economyMethods = {
         comfort: fill.comfort[1] ? fill.comfort[0] / fill.comfort[1] : null,
         luxury: fill.luxury[1] ? fill.luxury[0] / fill.luxury[1] : null,
       };
+      // what the city has grown used to: a running average of each tier's fill over about 20 turns.
+      // Losing goods hurts while the memory is fresh, then people get used to less.
+      const U = (c.usedTo ||= {});
+      for (const t of ['comfort', 'luxury']) {
+        const now = c.basket[t];
+        if (now == null) { delete U[t]; continue; }
+        U[t] = U[t] == null ? now : U[t] + (now - U[t]) / USED_TO_TURNS;
+      }
+      // goods this city makes or digs that it wants and goes short of: the realm took them elsewhere
+      c.extracted = BASKET.filter(b => (want[b.good] || 0) > (got[b.good] || 0) + 1e-9 && this.cityMakes(c, b.good)).map(b => b.good);
     }
+    // the realm's supply of each basket good, and how long it has gone short (for the AI)
+    pl.basketRatio = ratio;
+    pl.shortTurns = pl.shortTurns || {};
+    for (const b of BASKET) pl.shortTurns[b.good] = total[b.good] && ratio[b.good] < 0.7 ? (pl.shortTurns[b.good] || 0) + 1 : 0;
     return used;
+  },
+  // does this city produce good k itself: from its worked tiles, or with staff in the workshop that makes it
+  cityMakes(c, k) {
+    if (this.cityProduction(c)[k]) return true;
+    const R = RECIPES[k];
+    return !!(R && this.staffOf(c, R.building));
   },
   // Everything a tribe uses of a good per turn: army supply, food, luxuries, workshop inputs.
   goodDemand(pid, k) {

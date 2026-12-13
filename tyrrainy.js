@@ -989,7 +989,10 @@ function pickStarts(map, count, seed, specialtyOf, wrap = false, minFood = 0) {
 // or enter the territory of tribes they are not at war with; allies may pass.
 // (Trade moves to physical routes in a later phase.)
 
+
 const TRUCE_TURNS = 10;
+const EXTORT_N = 3; // goods a turn a levy takes
+const EXTORT_TURNS = 10;
 
 const diplomacyMethods = {
   relKey(a, b) { return a < b ? a + '|' + b : b + '|' + a; },
@@ -1127,18 +1130,35 @@ const diplomacyMethods = {
 
   // ---- offers
   // AI answers at once; a human answers at the start of their next turn.
-  offer(from, to, type) {
+  offer(from, to, type, extra = {}) {
     const pre = this.offerCheck(from, to, type);
     if (!pre.ok) return pre;
     if (this.players[to].human) {
       this.offers = (this.offers || []).filter(o => !(o.from === from && o.to === to && o.type === type));
-      this.offers.push({ from, to, type, turn: this.turn });
+      this.offers.push({ from, to, type, turn: this.turn, ...extra });
       return { ok: true, pending: true };
     }
-    const yes = this.aiAccepts(to, from, type);
-    if (yes) this.applyOffer(from, to, type);
+    const yes = this.aiAccepts(to, from, type, extra);
+    if (yes) this.applyOffer(from, to, type, extra);
+    else if (type === 'extort') this.refuseExtortion(from, to);
     return { ok: true, accepted: yes };
   },
+  // ---- extortion (jobs economy): a much stronger tribe short of a good demands a levy of it,
+  // EXTORT_N a turn for EXTORT_TURNS turns. Refusing gives it a grievance (see needW).
+  refuseExtortion(from, to) {
+    (this.players[from].extortRefused ||= {})[to] = this.turn;
+    this.addLog(`${this.players[to].name} refuses ${this.players[from].name}'s demands.`, to);
+  },
+  levyTick() {
+    this.levies = (this.levies || []).filter(l => l.until > this.turn && this.players[l.from]?.alive && this.players[l.to]?.alive && !this.atWar(l.from, l.to));
+    for (const l of this.levies) {
+      const st = this.stock(l.from), n = Math.min(l.n, st[l.k]);
+      st[l.k] -= n;
+      this.stock(l.to)[l.k] = Math.min(this.stockCap(l.to, l.k) + n, this.stock(l.to)[l.k] + n);
+      l.last = n;
+    }
+  },
+  leviesOf(pid) { return (this.levies || []).filter(l => l.from === pid || l.to === pid); },
   offerCheck(from, to, type) {
     if (!this.hasMet(from, to)) return { ok: false, why: 'You have not met them' };
     const st = this.relation(from, to).state;
@@ -1161,9 +1181,19 @@ const diplomacyMethods = {
     if (type === 'peace' && st !== 'war') return { ok: false, why: 'Not at war' };
     if (type === 'alliance' && (st === 'war' || st === 'alliance')) return { ok: false, why: st === 'war' ? 'Make peace first' : 'Already allied' };
     if (type === 'route') return this.canOpenRoute(from, to);
+    if (type === 'extort') {
+      if (st === 'war') return { ok: false, why: 'Already at war' };
+      if (this.leviesOf(to).some(l => l.to === from)) return { ok: false, why: 'Already paying you' };
+    }
     return { ok: true };
   },
-  applyOffer(from, to, type) {
+  applyOffer(from, to, type, extra = {}) {
+    if (type === 'extort') {
+      this.levies = this.levies || [];
+      this.levies.push({ from: to, to: from, k: extra.good, n: EXTORT_N, until: this.turn + EXTORT_TURNS, since: this.turn });
+      this.addLog(`${this.players[to].name} agrees to hand ${this.players[from].name} ${EXTORT_N} ${STRATEGIC[extra.good].name.toLowerCase()} a turn for ${EXTORT_TURNS} turns.`, to);
+      return;
+    }
     if (type === 'peace') this.makePeace(from, to);
     else if (type === 'alliance') this.formAlliance(from, to);
     else if (type === 'route') this.openRoute(from, to);
@@ -1174,7 +1204,8 @@ const diplomacyMethods = {
     if (!(this.offers || []).includes(o)) return { ok: false, why: 'Offer no longer stands' };
     if (o.type === 'terms' || o.type === 'arbitrate') return this.answerSubjectOffer(o, accept);
     this.offers = this.offers.filter(x => x !== o);
-    if (accept && this.offerCheck(o.from, o.to, o.type).ok) { this.applyOffer(o.from, o.to, o.type); return { ok: true }; }
+    if (accept && this.offerCheck(o.from, o.to, o.type).ok) { this.applyOffer(o.from, o.to, o.type, o); return { ok: true }; }
+    if (!accept && o.type === 'extort') { this.refuseExtortion(o.from, o.to); return { ok: true }; }
     if (accept) { this.addLog(`The ${o.type} offer from ${this.players[o.from].name} has lapsed.`, o.to); return { ok: false, why: 'The offer has lapsed' }; }
     this.addLog(`${this.players[o.to].name} declines ${this.players[o.from].name}'s ${o.type} offer.`, o.to);
     // a refusal makes the AI wait longer before asking again
@@ -1183,8 +1214,13 @@ const diplomacyMethods = {
     return { ok: true };
   },
   // How an AI judges an offer, using the same hostility weights that drive its wars.
-  aiAccepts(pid, from, type) {
+  aiAccepts(pid, from, type, extra = {}) {
     if (!this.players[pid].alive) return false;
+    if (type === 'extort') {
+      // pay up when clearly outmatched; appeasers bend sooner
+      const limit = this.players[pid].temper?.key === 'appeaser' ? 1.2 : 1.6;
+      return this.alliancePower(pid) * limit < this.power(from);
+    }
     const h = this.hostility(pid, from);
     const myP = this.power(pid), theirP = this.power(from);
     if (type === 'peace') {
@@ -1228,8 +1264,10 @@ const diplomacyMethods = {
 // capital, and hard requirements for advanced units and buildings. Mixed into Game.prototype.
 
 
+
 const CITY_GOOD_CAP = 2; // per good per city, before its specialty building doubles it
-const SUPPLY_PER = 4; // each 4 units needing a good consume 1 of it per turn
+const SUPPLY_PER = 4;
+const USED_TO_TURNS = 20; // how long cities take to get used to more, or less, of their goods // each 4 units needing a good consume 1 of it per turn
 
 const economyMethods = {
   stock(pid) {
@@ -1238,7 +1276,33 @@ const economyMethods = {
     for (const k of GOOD_KEYS) if (pl.stock[k] == null) pl.stock[k] = 0;
     return pl.stock;
   },
-  stockCap(pid) { return 8 + 2 * this.cities.filter(c => c.owner === pid).length; },
+  // share of a city's labor and goods lost to unrest (jobs economy): 10% per point of unrest above 2, at most 60%
+  unrestLoss(c) { return this.jobsOn?.() ? Math.min(0.6, 0.1 * Math.max(0, (c.unrest || 0) - 2)) : 0; },
+  stockCap(pid, k) { return k === 'food' && this.jobsOn?.() ? this.foodCap(pid) : 8 + 2 * this.cities.filter(c => c.owner === pid).length; },
+  // jobs economy: the stockpile keeps one turn's worth of surplus food (at least 4), +5 for each Granary
+  foodCap(pid) {
+    const gran = this.cities.filter(c => c.owner === pid && c.buildings.includes('granary')).length;
+    return Math.max(4, this.players[pid].lastFoodExport || 0) + 5 * gran;
+  },
+  // jobs economy: food past the cap is sold along trade routes to partners short of it (up to the
+  // route's capacity, at the food price, no tolls); what no one buys spoils. Returns what was left.
+  sellFood(pid, n) {
+    const pl = this.players[pid];
+    pl.lastFoodSold = 0;
+    for (const r of this.routesOf?.(pid) || []) {
+      if (n <= 0) break;
+      const to = r.a === pid ? r.b : r.a;
+      if (!r.path || this.atWar(pid, to) || !this.players[to]?.alive) continue;
+      const price = PRICE.food;
+      const k = Math.min(n, this.routeCap(), this.deficit(to, 'food'), Math.floor(this.players[to].gold / price));
+      if (k <= 0) continue;
+      n -= k; pl.lastFoodSold += k;
+      this.stock(to).food += k;
+      this.players[to].gold -= k * price; pl.gold += k * price;
+      r.foodSold = (r.foodSold || {}); r.foodSold[pid] = { turn: this.turn, n: k };
+    }
+    return n;
+  },
   // Ongoing supply for armies: units that needed a good to train keep consuming it.
   supplyNeed(pid) {
     const n = {};
@@ -1343,6 +1407,19 @@ const economyMethods = {
     const was = pl.unsupplied || {};
     pl.unsupplied = {};
     for (const k of GOOD_KEYS) st[k] += prod[k];
+    // jobs economy: restless cities work less, so a shock that stirs unrest also cuts output
+    if (this.jobsOn?.()) {
+      const conn = this.connectedCities(pid), carry = (pl.unrestLoss ||= {});
+      for (const c of this.cities) {
+        const f = c.owner === pid && conn.has(c.id) ? this.unrestLoss(c) : 0;
+        if (f) for (const [k, n] of Object.entries(this.cityProduction(c))) carry[k] = (carry[k] || 0) + n * f;
+      }
+      for (const k of Object.keys(carry)) {
+        const whole = Math.min(st[k], Math.floor(carry[k] + 1e-9));
+        st[k] -= whole; prod[k] -= whole; carry[k] -= whole;
+        if (carry[k] < 1e-9) delete carry[k];
+      }
+    }
     // processing: workshops in connected cities turn inputs into products
     const made = this.process(pid);
     // group needs (e.g. metal) draw on their members in order: iron first, then bronze
@@ -1363,7 +1440,16 @@ const economyMethods = {
     if (this.jobsOn?.()) this.feedArmy(pid, was);
     const lux = this.jobsOn?.() ? this.supplyBaskets(pid) : this.supplyLuxuries(pid);
     let lost = 0;
-    for (const k of GOOD_KEYS) { if (st[k] > cap) lost += st[k] - cap; st[k] = Math.min(cap, st[k]); }
+    if (this.jobsOn?.()) pl.lastFoodSold = 0;
+    for (const k of GOOD_KEYS) {
+      const ck = this.stockCap(pid, k);
+      if (st[k] <= ck) continue;
+      let over = st[k] - ck;
+      st[k] = ck;
+      if (k === 'food' && this.jobsOn?.()) over = this.sellFood(pid, over);
+      lost += over;
+      if (k === 'food') pl.lastFoodSpoiled = over;
+    }
     pl.lastOverflow = lost;
     pl.lastProd = prod;
     pl.lastMade = made;
@@ -1433,7 +1519,8 @@ const economyMethods = {
   armyRoom(pid) {
     const pl = this.players[pid], st = this.stock(pid);
     const net = (pl.lastFoodExport || 0) - (pl.lastEaten || 0) - this.armyFood(pid);
-    return Math.floor(2 * net + st.food / 10);
+    // each spare food feeds 2 soldiers, but the realm keeps half its spare food for reserve and trade
+    return Math.floor(net + st.food / 10);
   },
   feedArmy(pid, was = {}) {
     const st = this.stock(pid), pl = this.players[pid];
@@ -1540,8 +1627,28 @@ const economyMethods = {
         comfort: fill.comfort[1] ? fill.comfort[0] / fill.comfort[1] : null,
         luxury: fill.luxury[1] ? fill.luxury[0] / fill.luxury[1] : null,
       };
+      // what the city has grown used to: a running average of each tier's fill over about 20 turns.
+      // Losing goods hurts while the memory is fresh, then people get used to less.
+      const U = (c.usedTo ||= {});
+      for (const t of ['comfort', 'luxury']) {
+        const now = c.basket[t];
+        if (now == null) { delete U[t]; continue; }
+        U[t] = U[t] == null ? now : U[t] + (now - U[t]) / USED_TO_TURNS;
+      }
+      // goods this city makes or digs that it wants and goes short of: the realm took them elsewhere
+      c.extracted = BASKET.filter(b => (want[b.good] || 0) > (got[b.good] || 0) + 1e-9 && this.cityMakes(c, b.good)).map(b => b.good);
     }
+    // the realm's supply of each basket good, and how long it has gone short (for the AI)
+    pl.basketRatio = ratio;
+    pl.shortTurns = pl.shortTurns || {};
+    for (const b of BASKET) pl.shortTurns[b.good] = total[b.good] && ratio[b.good] < 0.7 ? (pl.shortTurns[b.good] || 0) + 1 : 0;
     return used;
+  },
+  // does this city produce good k itself: from its worked tiles, or with staff in the workshop that makes it
+  cityMakes(c, k) {
+    if (this.cityProduction(c)[k]) return true;
+    const R = RECIPES[k];
+    return !!(R && this.staffOf(c, R.building));
   },
   // Everything a tribe uses of a good per turn: army supply, food, luxuries, workshop inputs.
   goodDemand(pid, k) {
@@ -1771,7 +1878,7 @@ const tradeMethods = {
           this.stock(from)[k] -= n;
           const raider = this.raiderOn(p.path, from, to);
           if (raider) {
-            const st = this.stock(raider.owner), capR = this.stockCap(raider.owner);
+            const st = this.stock(raider.owner), capR = this.stockCap(raider.owner, k);
             st[k] = Math.min(capR, st[k] + n);
             r.last.raided = raider.owner;
             this.addLog(`${this.players[raider.owner].name} raiders seize ${n} ${STRATEGIC[k].name.toLowerCase()} bound for ${this.players[to].name}!`, raider.owner, raider.idx);
@@ -1780,7 +1887,7 @@ const tradeMethods = {
             continue;
           }
           const st = this.stock(to);
-          st[k] = Math.min(this.stockCap(to), st[k] + n);
+          st[k] = Math.min(this.stockCap(to, k), st[k] + n);
           this.players[to].gold -= n * unitPrice;
           this.players[from].gold += n * PRICE[k];
           r.last.gold[to] -= n * unitPrice; r.last.gold[from] += n * PRICE[k];
@@ -1898,7 +2005,7 @@ const vassalMethods = {
       this.setRelation(sv, o, 'vassal', { ...old, vassal: sv, overlord: o, since: this.turn });
     }
     const st = this.stock(o), vs = this.stock(v);
-    for (const k of GOOD_KEYS) st[k] = Math.min(this.stockCap(o), st[k] + vs[k]);
+    for (const k of GOOD_KEYS) st[k] = Math.min(this.stockCap(o, k), st[k] + vs[k]);
     this.players[o].gold += V.gold;
     V.alive = false; V.fell = this.turn; V.absorbedBy = o;
     this.routes = (this.routes || []).filter(r => r.a !== v && r.b !== v);
@@ -1970,7 +2077,7 @@ const vassalMethods = {
         this.stock(r.vassal)[k] -= n;
         const raider = this.raiderOn(p.path, r.vassal, r.overlord);
         const to = raider ? raider.owner : r.overlord;
-        this.stock(to)[k] = Math.min(this.stockCap(to), this.stock(to)[k] + n);
+        this.stock(to)[k] = Math.min(this.stockCap(to, k), this.stock(to)[k] + n);
         if (raider) { r.lastTribute.raided = raider.owner; this.addLog(`${this.players[raider.owner].name} raiders seize tribute bound for ${this.players[r.overlord].name}.`, raider.owner, raider.idx); }
         else r.lastTribute.goods[k] = (r.lastTribute.goods[k] || 0) + n;
       }
@@ -2621,18 +2728,21 @@ const FOCUS = {
 };
 const CENTER_FOOD = 3; // the city's own tile feeds three citizens
 const STARVE_TURNS = 3; // turns of hunger before a citizen is lost
-const GROWTH_CAP = { base: 2, comfort: 2, luxury: 2, focus: 2 }; // food per turn a city can put into growth
+const GROWTH_CAP = { needs: 0.5 }; // share of the size-based growth cap that depends on needs being met
 
 const jobsMethods = {
   jobsOn() { return this.settings?.economy === 'jobs'; },
   // Each level costs more food than the last, so cities keep growing but slow down.
-  // The most food a city can put into growth each turn: 2, +2 when its comforts are met and +2 when its luxuries
-  // are (a tier it doesn't want yet counts as met), +2 on Growth focus. Food past this goes to the stockpile.
-  growthCap(c) {
+  // The most food a city can put into growth each turn: its size (a level 7 city up to 7). Half of that depends
+  // on needs: comforts met give a quarter, luxuries met a quarter (a tier it doesn't want yet counts as met).
+  // Growth focus ignores needs. Food past this goes to the stockpile.
+  growthFactor(c) {
+    if (c.focus === 'growth') return 1;
     const B = c.basket || {};
     const fill = (t) => B[t] ?? 1;
-    return Math.round(GROWTH_CAP.base + GROWTH_CAP.comfort * fill('comfort') + GROWTH_CAP.luxury * fill('luxury') + (c.focus === 'growth' ? GROWTH_CAP.focus : 0));
+    return 1 - GROWTH_CAP.needs + GROWTH_CAP.needs * (fill('comfort') + fill('luxury')) / 2;
   },
+  growthCap(c) { return Math.max(1, Math.round(c.level * this.growthFactor(c))); },
   growthNeed(c) { return Math.round(1 + c.level + 0.75 * c.level * c.level); },
   // ---- what a worked tile yields: { food, prod, good, n }. A bare tile gives its terrain's
   // small yield; an improvement keeps the tile's labor and adds food or a good. A food
@@ -2714,7 +2824,7 @@ const jobsMethods = {
     const vv = (this._gv.v[pid] ||= {});
     if (vv[k] != null) return vv[k];
     const pl = this.players[pid];
-    const st = this.stock(pid), cap = this.stockCap(pid);
+    const st = this.stock(pid), cap = this.stockCap(pid, k);
     const made = (pl.lastProd?.[k] || 0) + (pl.lastMade?.[k] || 0);
     let v;
     if (st[k] >= cap - 1) v = 0.1; // it would only overflow
@@ -3019,6 +3129,8 @@ const KNOWLEDGE_PRICE = 2.2;
 const TAX_PER_LEVEL = 0.4; // phase 3: gold is liquidity now, not the engine of everything
 const HURRY_GOLD = 3; // gold per missing labor point // tech cost multiplier, calibrated to the old gold-based pace
 const RIOT_AT = 6;        // no training or construction
+const LOSS_UNREST = { comfort: 5, luxury: 4 }; // most unrest from losing all of a tier people were used to
+const SPRAWL_PER = { comfort: 1, luxury: 2 }; // extra cities held easily per basket good fully supplied
 const INSURRECTION_AT = 9; // rebel partisans may appear
 
 function rollTemper(rng, key) {
@@ -3400,6 +3512,8 @@ class Game {
     let r = 2 + (this.jobsOn() ? this.laborers(city) + this.tileLabor(city) : city.level) + (city.capital ? 1 : 0);
     if (city.buildings.includes(SPECIALTY[city.specialty].building)) r += 1;
     if (city.hunger > 0.3) r = Math.ceil(r / 2);
+    const lost = this.unrestLoss?.(city) || 0;
+    if (lost) r = Math.max(1, Math.round(r * (1 - lost)));
     return r;
   }
   laborCap(city) { return 4 * this.laborRate(city); }
@@ -3466,8 +3580,9 @@ class Game {
     // generic pressures are felt more keenly the more foreign the ruler is to the city
     const generic = [];
     const n = this.cities.filter(c => c.owner === pid).length;
-    const size = Math.floor(Math.max(0, n - 4) / 2);
-    if (size) generic.push(['Sprawling realm (' + n + ' cities)', size]);
+    const free = this.sprawlFree(pid);
+    const size = Math.floor(Math.max(0, n - free) / 2);
+    if (size) generic.push(['Sprawling realm (' + n + ' cities' + (free > 4 ? `, ${free} held easily thanks to its goods` : '') + ')', size]);
     const aff = this.affinity(city);
     if (city.capturedTurn != null && this.turn - city.capturedTurn < 15) generic.push(['Recently conquered', 2]);
     if (this.occupation(city).occupied > 0) generic.push(['Enemies in our lands', 1]);
@@ -3485,10 +3600,20 @@ class Game {
     if (aff >= 2) pressure.push([AFFINITY[aff].name, aff - 1]);
     if (city.riotUntil != null && this.turn <= city.riotUntil) pressure.push(['Festival riot', 2]);
     if (city.hunger > 0) pressure.push(['Hunger', Math.ceil(2 * city.hunger)]);
+    if (this.jobsOn?.() && pl.armyHunger && this.units.some(u => u.owner === pid && !UNITS[u.type].traits?.includes('settler') && this.dist(u.idx, city.idx) <= 1)) pressure.push(['Hungry soldiers', 1]);
     const B = this.jobsOn?.() ? city.basket : null;
     if (B) {
       // jobs economy: comforts unmet press on the city; luxuries calm it
       if (B.comfort != null && B.comfort < 1) pressure.push(['Short of comforts (' + this.basketText(city, 'comfort') + ')', Math.ceil(2 * (1 - B.comfort) - 1e-9)]);
+      // losing what people were used to hurts more than never having it, until they get used to less
+      const U = city.usedTo || {};
+      for (const [t, w, name] of [['comfort', LOSS_UNREST.comfort, 'comforts'], ['luxury', LOSS_UNREST.luxury, 'luxuries']]) {
+        const lost = B[t] != null && U[t] != null ? Math.round(w * Math.max(0, U[t] - B[t])) : 0;
+        if (lost) pressure.push([`Lost ${name} they were used to`, lost]);
+      }
+      // goods the city makes and wants, taken elsewhere while it goes short
+      const ex = city.extracted || [];
+      if (ex.length) pressure.push([`Their own ${ex.map(k => STRATEGIC[k].name.toLowerCase()).join(', ')} sent elsewhere`, Math.min(2, ex.length)]);
     } else if (city.level >= 6 && !(city.lux?.length)) pressure.push(['Wants luxuries', 1]);
     if (city.capital) calm.push(['Capital', 3]);
     if (aff === 0) calm.push(['Homeland', 1]);
@@ -3517,6 +3642,13 @@ class Game {
     return { ok: true };
   }
   rioting(city) { return (city.unrest || 0) >= RIOT_AT; }
+  // Cities a realm holds before sprawl unrest starts: 4, and under the jobs economy +1 for each comfort and
+  // +2 for each luxury it keeps its cities fully supplied with. A realm in decline loses this at once.
+  sprawlFree(pid) {
+    if (!this.jobsOn?.()) return 4;
+    const r = this.players[pid]?.basketRatio || {};
+    return 4 + BASKET.reduce((a, b) => a + (r[b.good] >= 0.95 ? SPRAWL_PER[b.tier] : 0), 0);
+  }
   moodState(city) {
     const u = city.unrest || 0;
     if (u >= INSURRECTION_AT) return 'insurrection';
@@ -3904,6 +4036,7 @@ class Game {
     let supplierW = 0;
     if (this.suppliersOf) for (const s of this.suppliersOf(pid)) if (s !== target && this.atWar(target, s)) supplierW += 0.5;
     supplierW = Math.min(1, supplierW);
+    const needW = this.needW(pid, target);
     let w;
     if (leader >= 0 && leader !== pid && target === leader) {
       w = 1 + grudge + threatW + 3 * C;
@@ -3915,7 +4048,25 @@ class Game {
     }
     // gifts buy goodwill (favour fades over time)
     const favor = Math.min(1.2, (T.favor?.[target] || 0) / 50);
-    return Math.max(0.1, w + supplierW - favor);
+    return Math.max(0.1, w + supplierW + needW - favor);
+  }
+  // Jobs economy: a realm short of a good its cities want (5+ turns) eyes the tribes that have it, more the
+  // longer the shortage lasts, unless it already trades with them; a refused demand adds to it.
+  needW(pid, target) {
+    if (!this.jobsOn?.()) return 0;
+    const pl = this.players[pid];
+    let w = 0;
+    if (!this.routeBetween?.(pid, target)) for (const k of this.shortGoods(pid)) if (this.holdsGood(target, k)) w += Math.min(0.6, (pl.shortTurns[k] || 0) / 30);
+    if (this.turn - (pl.extortRefused?.[target] ?? -99) < 30) w += 0.5;
+    return Math.min(1.2, w);
+  }
+  shortGoods(pid) { return Object.entries(this.players[pid].shortTurns || {}).filter(([, t]) => t >= 5).map(([k]) => k); }
+  holdsGood(pid, k) { const pl = this.players[pid]; return !!pl?.alive && ((pl.lastProd?.[k] || 0) + (pl.lastMade?.[k] || 0) > 0 || this.surplus(pid, k) > 0); }
+  // a tribe's strength with its allies, vassals and overlord (for extortion)
+  alliancePower(pid) {
+    let p = this.power(pid);
+    for (const o of this.contenders()) if (o.id !== pid && this.allied(pid, o.id)) p += this.power(o.id);
+    return p;
   }
   coalitionMembers() {
     const live = new Set(this.contenders().map(p => p.id));
@@ -4473,7 +4624,7 @@ class Game {
         this.addLog(`${pl.name} found survivors in the ruins: they settle in ${c.name} (+1 citizen)`, pl.id, u.idx); return;
       }
       const st = this.stock(u.owner), f = 4 + this.rng.int(5);
-      st.food = Math.min(this.stockCap(u.owner), st.food + f);
+      st.food = Math.min(this.stockCap(u.owner, 'food') + f, st.food + f);
       this.addLog(`${pl.name} found old grain stores in the ruins: +${f} food`, pl.id, u.idx); return;
     }
     const g = 6 + this.rng.int(8);
@@ -4885,6 +5036,7 @@ class Game {
     }
     if (wrapped || next <= this.current) {
       this.tradeTick();
+      this.levyTick();
       this.vassalTick();
       this.recordHistory();
       for (const p of this.players) if (p.alive) this.bumpPeak(p.id);
@@ -5075,7 +5227,7 @@ function diplomacyAct(g, pid) {
   const myP = g.power(pid);
   const others = g.contenders().filter(p => p.id !== pid && g.hasMet(pid, p.id));
   const offerOk = (o, type) => (g.turn - (pl.lastOffer[o + type] ?? -99)) >= 5;
-  const offer = (o, type) => { pl.lastOffer[o + type] = g.turn; return g.offer(pid, o, type); };
+  const offer = (o, type, extra) => { pl.lastOffer[o + type] = g.turn; return g.offer(pid, o, type, extra); };
   releaseRestless(g, pid);
   manageSubjects(g, pid);
   // vassals: bide their time, break free when liberty peaks and they can stand alone (with
@@ -5133,6 +5285,12 @@ function diplomacyAct(g, pid) {
     if (r.state === 'alliance') {
       if (h > 2.1) g.breakAlliance(pid, o.id);
       continue;
+    }
+    // jobs economy: short of a good its cities want, a much stronger tribe demands it from one that has it
+    // (anyone else tries trade first; a long shortage or a refused demand stokes hostility: see needW)
+    if (g.jobsOn() && wars === 0 && !g.routeBetween(pid, o.id) && (g.turn - (pl.lastOffer[o.id + 'extort'] ?? -99)) >= 15) {
+      const k = g.shortGoods(pid).find(k => g.holdsGood(o.id, k));
+      if (k && myP >= 1.5 * g.alliancePower(o.id)) { const res = offer(o.id, 'extort', { good: k }); if (res.accepted) continue; }
     }
     const thr = (WAR_AT[T.key] ?? 2.2) - (T.joined === o.id ? 0.6 : 0);
     // 1. hostile and able
@@ -6756,6 +6914,7 @@ class Renderer {
 
 
 
+
 // jobs economy: what a worked tile gives, as text ("+2 food, +1 labor, +1 copper")
 const num = (n) => Math.round(n * 10) / 10;
 function outText(o) {
@@ -6995,6 +7154,14 @@ function showOffers(pl) {
     const done2 = (yes) => { const r = game.answerOffer(o, yes); if (!r.ok) toast(r.why); closeModal(); refreshAll(); setTimeout(() => showOffers(pl), 50); };
     $('btnAcc').onclick = () => done2(true);
     $('btnDec').onclick = () => done2(false);
+    return;
+  }
+  if (o.type === 'extort') {
+    const gname = STRATEGIC[o.good].name.toLowerCase();
+    openModal(`<h2>${chip(from)} ${esc(from.name)} demand ${gname}</h2><p>Their cities are short of ${gname}, and they want ${EXTORT_N} a turn from you for ${EXTORT_TURNS} turns, free. They are much stronger than you and your allies. If you refuse, they may go to war over it.</p><p><button class="primary" id="btnAcc">Pay</button> <button id="btnDec" style="background:#5a2020">Refuse</button></p>`);
+    const done3 = (yes) => { const r = game.answerOffer(o, yes); if (!r.ok) toast(r.why); closeModal(); refreshAll(); setTimeout(() => showOffers(pl), 50); };
+    $('btnAcc').onclick = () => done3(true);
+    $('btnDec').onclick = () => done3(false);
     return;
   }
   if (o.type === 'route') {
@@ -7427,7 +7594,7 @@ function citizensBlock(c, canAct) {
   else foodTxt += `<span class="dim">no surplus</span>`;
   h += `<div class="row"><span>Food</span><span>${foodTxt}</span></div>`;
   const B = c.basket || {}, pc = (t) => B[t] == null ? 'not wanted yet' : `${Math.round(B[t] * 100)}% met`;
-  h += `<div class="row"><span>Growth cap</span><span><b>${Math.round(cap * 10) / 10}</b> food/turn <span class="dim">(2, +2 × comforts ${pc('comfort')}, +2 × luxuries ${pc('luxury')}${c.focus === 'growth' ? ', +2 growth focus' : ''})</span></span></div>`;
+  h += `<div class="row"><span>Growth cap</span><span><b>${cap}</b> food/turn <span class="dim">(${c.focus === 'growth' ? `size ${c.level}, growth focus` : `size ${c.level} × ${Math.round(game.growthFactor(c) * 100)}%: half set by comforts ${pc('comfort')} and luxuries ${pc('luxury')}`})</span></span></div>`;
   if (over && !game.isConnected(c)) h += `<div class="desc" style="color:#ff9a60">${over} food a turn spoils: the city is cut off from the stockpile.</div>`;
   const turns = grow > 0 ? Math.ceil((need - have) / grow) : null;
   const pct = Math.min(100, Math.round(have / need * 100));
@@ -7491,7 +7658,7 @@ function cityPanel(c) {
       affNote += ` Integrates in ${need - (c.held % need)} turns.`;
     }
     h += `<div class="desc">${affNote}</div>`;
-    h += `<div class="row"><span>Labor</span><span><b>⚒ ${Math.floor(c.labor || 0)}</b>/${game.laborCap(c)} <span class="dim">+${game.laborRate(c)}/turn${c.hunger > 0.3 ? ' (halved by hunger)' : ''}</span></span></div>`;
+    h += `<div class="row"><span>Labor</span><span><b>⚒ ${Math.floor(c.labor || 0)}</b>/${game.laborCap(c)} <span class="dim">+${game.laborRate(c)}/turn${c.hunger > 0.3 ? ' (halved by hunger)' : ''}${game.unrestLoss(c) ? ` (−${Math.round(game.unrestLoss(c) * 100)}% labor and goods from unrest)` : ''}</span></span></div>`;
     h += `<div class="row"><span>Income</span><b>+${game.cityIncome(c)} gold</b></div>`;
     const fd = game.jobsOn() ? 0 : game.foodDemand(c);
     if (game.jobsOn()) h += citizensBlock(c, mine && myTurn());
@@ -8032,7 +8199,7 @@ function showGoods() {
   const st = game.stock(pid), prod = game.production(pid), need = { ...game.supplyNeed(pid) }, lost = game.stranded(pid), cap = game.stockCap(pid);
   for (const gk of Object.keys(GROUPS)) if (need[gk]) { const m = game.preferredMember(pid, gk); need[m] = (need[m] || 0) + need[gk]; }
   let h = `<h2>Strategic goods <button id="btnChains" style="float:right;margin-right:40px;font-size:13px">Production chains (P)</button></h2><p class="dim">Goods come from deposits worked by improvements (at most 2 of a good per city, doubled by its specialty building) and flow into one national stockpile (cap ${cap}: 8 + 2 per city), but only from cities connected to your capital. They are spent to train advanced units and raise buildings, and every 4 units that needed a good keep consuming 1 per turn as supply. Cities of level 3+ <b>eat</b> food (level − 2 each). Hungry cities stop growing and grow restless, and cut-off cities eat only what they grow. Cities of level 4+ take one of each <b>luxury</b> (cloth, spice), largest first, and each calms them by 1. Cities of level 6+ with none grumble.</p>`;
-  if (game.jobsOn()) h = h.replace(/Cities of level 3\+ <b>eat<\/b>.*?grumble\./, `Cities draw food from the stockpile only when their own farms fall short. Cities also consume goods by size: <b>comforts</b> (${BASKET.filter(b => b.tier === 'comfort').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}) and <b>luxuries</b> (${BASKET.filter(b => b.tier === 'luxury').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}). Each good is shared out in proportion to what cities want. Unmet comforts raise unrest by up to 2 and fully met ones calm by 1; luxuries calm by up to 2.`);
+  if (game.jobsOn()) h = h.replace(/Cities of level 3\+ <b>eat<\/b>.*?grumble\./, `Cities draw food from the stockpile only when their own farms fall short. Cities also consume goods by size: <b>comforts</b> (${BASKET.filter(b => b.tier === 'comfort').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}) and <b>luxuries</b> (${BASKET.filter(b => b.tier === 'luxury').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}). Each good is shared out in proportion to what cities want. Unmet comforts raise unrest by up to 2 and fully met ones calm by 1; luxuries calm by up to 2. The stockpile keeps one turn's surplus food (${game.foodCap(pid)} now, +5 per Granary); food past it is sold along your trade routes${pl.lastFoodSold ? ` (${pl.lastFoodSold} last turn)` : ''} or spoils${pl.lastFoodSpoiled ? ` (${pl.lastFoodSpoiled} last turn)` : ''}.${game.leviesOf(pid).map(l => ` ${l.from === pid ? `You pay the ${esc(game.players[l.to].name)}` : `The ${esc(game.players[l.from].name)} pay you`} ${l.n} ${STRATEGIC[l.k].name.toLowerCase()} a turn until turn ${l.until}.`).join('')}`);
   h += `<table class="tribes"><tr><th>Good</th><th>Stock</th><th>Produced</th><th>Made / used</th><th>Army supply</th><th>Cities ${game.jobsOn() ? 'use' : 'eat'}</th><th>Stranded</th><th>Comes from</th><th>Used by</th></tr>`;
   for (const k of GOOD_KEYS) {
     if (!game.jobsOn() && RECIPES[k]?.jobs) continue;
@@ -8379,7 +8546,7 @@ function showHelp() {
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
   <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
-  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is 2, +2 when the city's comforts are met and +2 when its luxuries are (+2 on Growth focus); food past it goes to the national stockpile. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 3 unrest for comforts and 2 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
   <li>Your unit cap is the sum of (city level + 1). ${game?.jobsOn?.() ? 'In the jobs economy units cost no gold: they eat food (see above).' : 'Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.'}</li></ul>
   <h3>Labor</h3>
@@ -8400,7 +8567,7 @@ function showHelp() {
   <p>(Game option, on by default.) Everything you know costs knowledge every turn: 1, 2, 3 or 4 per tech by tier. A subject pays nothing for what its overlord knows. Upkeep halves if a trade partner, vassal or overlord also knows it, and drops a further 25% if any tribe at peace with you does: <b>contact keeps ideas alive, isolation is expensive</b>. Your knowledge stock is the buffer. When it runs dry, decline builds; at 10 you must let a technology go, and you choose which. Only knowledge nothing else depends on can be lost, so the most advanced goes first. What you've built keeps working. Forgotten techs are cheaper to relearn. Two losses within 10 turns bring on a <b>Dark Age</b>, which lifts after 15 turns without further losses. You may also let a tech fade on purpose from the tech screen.</p>
   <h3>Unrest</h3>
   <p>Every city feels <b>pressure</b>:</p>
-  <ul><li>a sprawling realm (+1 per 2 cities past 4);</li>
+  <ul><li>a sprawling realm (+1 per 2 cities past 4; under the jobs economy, +1 city per comfort and +2 per luxury kept fully supplied);</li>
   <li>foreign or alien culture;</li>
   <li>recent conquest;</li>
   <li>crowding (level 4+);</li>

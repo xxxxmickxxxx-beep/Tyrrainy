@@ -112,7 +112,7 @@ function diplomacyAct(g, pid) {
   const myP = g.power(pid);
   const others = g.contenders().filter(p => p.id !== pid && g.hasMet(pid, p.id));
   const offerOk = (o, type) => (g.turn - (pl.lastOffer[o + type] ?? -99)) >= 5;
-  const offer = (o, type) => { pl.lastOffer[o + type] = g.turn; return g.offer(pid, o, type); };
+  const offer = (o, type, extra) => { pl.lastOffer[o + type] = g.turn; return g.offer(pid, o, type, extra); };
   releaseRestless(g, pid);
   manageSubjects(g, pid);
   // vassals: bide their time, break free when liberty peaks and they can stand alone (with
@@ -170,6 +170,12 @@ function diplomacyAct(g, pid) {
     if (r.state === 'alliance') {
       if (h > 2.1) g.breakAlliance(pid, o.id);
       continue;
+    }
+    // jobs economy: short of a good its cities want, a much stronger tribe demands it from one that has it
+    // (anyone else tries trade first; a long shortage or a refused demand stokes hostility: see needW)
+    if (g.jobsOn() && wars === 0 && !g.routeBetween(pid, o.id) && (g.turn - (pl.lastOffer[o.id + 'extort'] ?? -99)) >= 15) {
+      const k = g.shortGoods(pid).find(k => g.holdsGood(o.id, k));
+      if (k && myP >= 1.5 * g.alliancePower(o.id)) { const res = offer(o.id, 'extort', { good: k }); if (res.accepted) continue; }
     }
     const thr = (WAR_AT[T.key] ?? 2.2) - (T.joined === o.id ? 0.6 : 0);
     // 1. hostile and able

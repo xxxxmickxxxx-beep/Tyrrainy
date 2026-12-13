@@ -5,7 +5,10 @@
 // or enter the territory of tribes they are not at war with; allies may pass.
 // (Trade moves to physical routes in a later phase.)
 
+import { STRATEGIC } from './data.js';
 export const TRUCE_TURNS = 10;
+export const EXTORT_N = 3; // goods a turn a levy takes
+export const EXTORT_TURNS = 10;
 
 export const diplomacyMethods = {
   relKey(a, b) { return a < b ? a + '|' + b : b + '|' + a; },
@@ -143,18 +146,35 @@ export const diplomacyMethods = {
 
   // ---- offers
   // AI answers at once; a human answers at the start of their next turn.
-  offer(from, to, type) {
+  offer(from, to, type, extra = {}) {
     const pre = this.offerCheck(from, to, type);
     if (!pre.ok) return pre;
     if (this.players[to].human) {
       this.offers = (this.offers || []).filter(o => !(o.from === from && o.to === to && o.type === type));
-      this.offers.push({ from, to, type, turn: this.turn });
+      this.offers.push({ from, to, type, turn: this.turn, ...extra });
       return { ok: true, pending: true };
     }
-    const yes = this.aiAccepts(to, from, type);
-    if (yes) this.applyOffer(from, to, type);
+    const yes = this.aiAccepts(to, from, type, extra);
+    if (yes) this.applyOffer(from, to, type, extra);
+    else if (type === 'extort') this.refuseExtortion(from, to);
     return { ok: true, accepted: yes };
   },
+  // ---- extortion (jobs economy): a much stronger tribe short of a good demands a levy of it,
+  // EXTORT_N a turn for EXTORT_TURNS turns. Refusing gives it a grievance (see needW).
+  refuseExtortion(from, to) {
+    (this.players[from].extortRefused ||= {})[to] = this.turn;
+    this.addLog(`${this.players[to].name} refuses ${this.players[from].name}'s demands.`, to);
+  },
+  levyTick() {
+    this.levies = (this.levies || []).filter(l => l.until > this.turn && this.players[l.from]?.alive && this.players[l.to]?.alive && !this.atWar(l.from, l.to));
+    for (const l of this.levies) {
+      const st = this.stock(l.from), n = Math.min(l.n, st[l.k]);
+      st[l.k] -= n;
+      this.stock(l.to)[l.k] = Math.min(this.stockCap(l.to, l.k) + n, this.stock(l.to)[l.k] + n);
+      l.last = n;
+    }
+  },
+  leviesOf(pid) { return (this.levies || []).filter(l => l.from === pid || l.to === pid); },
   offerCheck(from, to, type) {
     if (!this.hasMet(from, to)) return { ok: false, why: 'You have not met them' };
     const st = this.relation(from, to).state;
@@ -177,9 +197,19 @@ export const diplomacyMethods = {
     if (type === 'peace' && st !== 'war') return { ok: false, why: 'Not at war' };
     if (type === 'alliance' && (st === 'war' || st === 'alliance')) return { ok: false, why: st === 'war' ? 'Make peace first' : 'Already allied' };
     if (type === 'route') return this.canOpenRoute(from, to);
+    if (type === 'extort') {
+      if (st === 'war') return { ok: false, why: 'Already at war' };
+      if (this.leviesOf(to).some(l => l.to === from)) return { ok: false, why: 'Already paying you' };
+    }
     return { ok: true };
   },
-  applyOffer(from, to, type) {
+  applyOffer(from, to, type, extra = {}) {
+    if (type === 'extort') {
+      this.levies = this.levies || [];
+      this.levies.push({ from: to, to: from, k: extra.good, n: EXTORT_N, until: this.turn + EXTORT_TURNS, since: this.turn });
+      this.addLog(`${this.players[to].name} agrees to hand ${this.players[from].name} ${EXTORT_N} ${STRATEGIC[extra.good].name.toLowerCase()} a turn for ${EXTORT_TURNS} turns.`, to);
+      return;
+    }
     if (type === 'peace') this.makePeace(from, to);
     else if (type === 'alliance') this.formAlliance(from, to);
     else if (type === 'route') this.openRoute(from, to);
@@ -190,7 +220,8 @@ export const diplomacyMethods = {
     if (!(this.offers || []).includes(o)) return { ok: false, why: 'Offer no longer stands' };
     if (o.type === 'terms' || o.type === 'arbitrate') return this.answerSubjectOffer(o, accept);
     this.offers = this.offers.filter(x => x !== o);
-    if (accept && this.offerCheck(o.from, o.to, o.type).ok) { this.applyOffer(o.from, o.to, o.type); return { ok: true }; }
+    if (accept && this.offerCheck(o.from, o.to, o.type).ok) { this.applyOffer(o.from, o.to, o.type, o); return { ok: true }; }
+    if (!accept && o.type === 'extort') { this.refuseExtortion(o.from, o.to); return { ok: true }; }
     if (accept) { this.addLog(`The ${o.type} offer from ${this.players[o.from].name} has lapsed.`, o.to); return { ok: false, why: 'The offer has lapsed' }; }
     this.addLog(`${this.players[o.to].name} declines ${this.players[o.from].name}'s ${o.type} offer.`, o.to);
     // a refusal makes the AI wait longer before asking again
@@ -199,8 +230,13 @@ export const diplomacyMethods = {
     return { ok: true };
   },
   // How an AI judges an offer, using the same hostility weights that drive its wars.
-  aiAccepts(pid, from, type) {
+  aiAccepts(pid, from, type, extra = {}) {
     if (!this.players[pid].alive) return false;
+    if (type === 'extort') {
+      // pay up when clearly outmatched; appeasers bend sooner
+      const limit = this.players[pid].temper?.key === 'appeaser' ? 1.2 : 1.6;
+      return this.alliancePower(pid) * limit < this.power(from);
+    }
     const h = this.hostility(pid, from);
     const myP = this.power(pid), theirP = this.power(from);
     if (type === 'peace') {

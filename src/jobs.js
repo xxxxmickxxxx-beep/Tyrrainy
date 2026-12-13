@@ -32,18 +32,21 @@ export const FOCUS = {
 };
 export const CENTER_FOOD = 3; // the city's own tile feeds three citizens
 export const STARVE_TURNS = 3; // turns of hunger before a citizen is lost
-export const GROWTH_CAP = { base: 2, comfort: 2, luxury: 2, focus: 2 }; // food per turn a city can put into growth
+export const GROWTH_CAP = { needs: 0.5 }; // share of the size-based growth cap that depends on needs being met
 
 export const jobsMethods = {
   jobsOn() { return this.settings?.economy === 'jobs'; },
   // Each level costs more food than the last, so cities keep growing but slow down.
-  // The most food a city can put into growth each turn: 2, +2 when its comforts are met and +2 when its luxuries
-  // are (a tier it doesn't want yet counts as met), +2 on Growth focus. Food past this goes to the stockpile.
-  growthCap(c) {
+  // The most food a city can put into growth each turn: its size (a level 7 city up to 7). Half of that depends
+  // on needs: comforts met give a quarter, luxuries met a quarter (a tier it doesn't want yet counts as met).
+  // Growth focus ignores needs. Food past this goes to the stockpile.
+  growthFactor(c) {
+    if (c.focus === 'growth') return 1;
     const B = c.basket || {};
     const fill = (t) => B[t] ?? 1;
-    return Math.round(GROWTH_CAP.base + GROWTH_CAP.comfort * fill('comfort') + GROWTH_CAP.luxury * fill('luxury') + (c.focus === 'growth' ? GROWTH_CAP.focus : 0));
+    return 1 - GROWTH_CAP.needs + GROWTH_CAP.needs * (fill('comfort') + fill('luxury')) / 2;
   },
+  growthCap(c) { return Math.max(1, Math.round(c.level * this.growthFactor(c))); },
   growthNeed(c) { return Math.round(1 + c.level + 0.75 * c.level * c.level); },
   // ---- what a worked tile yields: { food, prod, good, n }. A bare tile gives its terrain's
   // small yield; an improvement keeps the tile's labor and adds food or a good. A food
@@ -125,7 +128,7 @@ export const jobsMethods = {
     const vv = (this._gv.v[pid] ||= {});
     if (vv[k] != null) return vv[k];
     const pl = this.players[pid];
-    const st = this.stock(pid), cap = this.stockCap(pid);
+    const st = this.stock(pid), cap = this.stockCap(pid, k);
     const made = (pl.lastProd?.[k] || 0) + (pl.lastMade?.[k] || 0);
     let v;
     if (st[k] >= cap - 1) v = 0.1; // it would only overflow
