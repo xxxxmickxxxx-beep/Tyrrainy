@@ -807,7 +807,8 @@ function cityPanel(c) {
     h += `</div>`;
     h += grandBlock(c);
     if (!c.capital && (game.canReleaseCity(c).ok || game.grantTargets(c).length)) h += `<h4>Indirect rule</h4><div class="opts"><button data-act="releasecity">Release or grant this city…<small>as a client realm, or to one of your subjects</small></button></div>`;
-    if (c.buildings.length) h += `<div class="desc">Built: ${c.buildings.map(b => BUILDINGS[b].name).join(', ')}</div>`;
+    if (game.jobsOn()) h += buildingsBlock(c);
+    else if (c.buildings.length) h += `<div class="desc">Built: ${c.buildings.map(b => BUILDINGS[b].name).join(', ')}</div>`;
     if (c.wonders?.length) h += `<div class="desc">Wonders: <b>${c.wonders.map(w => WONDERS[w].name).join(', ')}</b></div>`;
     // workable tiles summary
     const work = [];
@@ -815,6 +816,31 @@ function cityPanel(c) {
     if (work.length) h += `<div class="desc">Tip: click tiles in this city's border to build improvements (${[...new Set(work)].map(k => IMPROVEMENTS[k].name).join(', ')}).</div>`;
   } else if (c.buildings.length) h += `<div class="desc">Buildings: ${c.buildings.map(b => BUILDINGS[b].name).join(', ')}</div>`;
   return h;
+}
+
+// Jobs economy: each building's upkeep, with idle / abandon / wake / restore
+function buildingsBlock(c) {
+  const idle = Object.keys(c.idleB || {}), ruin = Object.keys(c.ruinB || {});
+  if (!c.buildings.length && !idle.length && !ruin.length) return '';
+  const g1 = n => (Math.round(n * 10) / 10).toString();
+  let h = `<h4>Buildings <small>upkeep ${g1(game.cityUpkeep(c))} gold/turn, first 1 free</small></h4><div class="opts">`;
+  for (const b of c.buildings) {
+    h += `<div class="desc"><b>${BUILDINGS[b].name}</b> <small>${g1(game.upkeepOf(c, b))} gold</small> `
+      + `<button data-act="idleb" data-k="${b}" title="Stops working; pays half upkeep">Idle</button> `
+      + `<button data-act="abandonb" data-k="${b}" title="No upkeep; falls into ruin after 20 turns unless restored">Abandon</button></div>`;
+  }
+  for (const b of idle) {
+    const chk = game.canWake(c, b);
+    h += `<div class="desc"><b>${BUILDINGS[b].name}</b> <small>idle, ${g1(BUILDINGS[b].cost / 20)} gold</small> `
+      + `<button data-act="wakeb" data-k="${b}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">Wake ${workLabel(game.wakeCost(b), chk)}</button> `
+      + `<button data-act="abandonb" data-k="${b}">Abandon</button></div>`;
+  }
+  for (const b of ruin) {
+    const chk = game.canWake(c, b);
+    h += `<div class="desc"><b>${BUILDINGS[b].name}</b> <small>abandoned, ruined in ${game.decayLeft(c, b)} turns</small> `
+      + `<button data-act="wakeb" data-k="${b}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">Restore ${workLabel(game.restoreCost(b), chk)}</button></div>`;
+  }
+  return h + `</div>`;
 }
 
 // Grand projects: once per tribe, begun at a site, fed by every connected city's labor
@@ -960,6 +986,12 @@ function panelAction(d) {
   if (d.act === 'staff') { const r = game.pinStaff(game.cityById(sel.id), d.k, +d.d); if (!r.ok) toast(r.why); refreshAll(); return; }
   if (d.act === 'clearpins') { game.clearPins(game.cityById(sel.id)); refreshAll(); return; }
   if (d.act === 'pintile') { const tl = game.tiles[sel.idx]; const r = game.togglePinTile(game.cityById(tl.ownerCity), sel.idx); if (!r.ok) toast(r.why); refreshAll(); return; }
+  if (d.act === 'idleb' || d.act === 'abandonb' || d.act === 'wakeb') {
+    const c = game.cityById(sel.id);
+    if (d.act === 'abandonb' && !confirm(`Abandon the ${BUILDINGS[d.k].name}? It falls into ruin in 20 turns unless restored.`)) return;
+    const r = d.act === 'idleb' ? game.idleBuilding(c, d.k) : d.act === 'abandonb' ? game.abandonBuilding(c, d.k) : game.wakeBuilding(c, d.k);
+    if (!r.ok) toast(r.why); refreshAll(); return;
+  }
   if (d.act === 'cancelgoto') { const u = selUnit(); if (u) u.goto = null; select(sel); return; }
   if (d.act === 'train') {
     const c = game.cityById(sel.id);
@@ -1643,7 +1675,7 @@ function showHelp() {
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
   <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
-  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary, which any city can build; plains cities also get +1 food per worked farm from theirs); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 5 unrest for comforts and 4 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary, which any city can build; plains cities also get +1 food per worked farm from theirs); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 5 unrest for comforts and 4 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities. Buildings cost gold upkeep each turn: a tenth of their build cost (a 5-labor building costs 0.5), half for a job building nobody works, with the first 1 gold in each city free. From a city's panel you can <b>idle</b> a building (it stops working and pays half upkeep; waking it costs a quarter of its build in labor) or <b>abandon</b> it (no upkeep, but it falls into ruin after 20 turns; restoring it before then costs half its build). An empty treasury idles buildings on its own, empty job buildings first, then the costliest; calming buildings are spared.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
   <li>Your unit cap is the sum of (city level + 1). ${game?.jobsOn?.() ? 'In the jobs economy units cost no gold: they eat food (see above).' : 'Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.'}</li></ul>
   <h3>Labor</h3>

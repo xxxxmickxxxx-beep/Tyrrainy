@@ -726,6 +726,45 @@ function jobsBuildValue(g, c, b) {
   return v / B.cost;
 }
 
+// Jobs economy: idle a building that isn't earning its upkeep while the treasury runs a deficit,
+// and wake idle ones once there is gold to spare. One change a turn either way.
+function builtValue(g, c, b) {
+  const B = BUILDINGS[b], S = SLOTS[b];
+  if (S) return g.staffOf(c, b) ? 2 : 0;
+  if (B.calm) return g.unrest(c).net > -B.calm - 1 ? 3 : 0.3; // still holding the peace?
+  if (b === 'walls' || b === 'watchtower') return g.warsOf(c.owner).length || enemiesNear(g, c.owner, c.idx, 4) ? 3 : 0.6;
+  return 1.5;
+}
+function manageBuildings(g, pid, reserve) {
+  const pl = g.players[pid], net = g.income(pid);
+  const cities = g.cities.filter(c => c.owner === pid);
+  if (net < 0 && pl.gold < reserve * 2) {
+    let worst = null, wv = Infinity;
+    for (const c of cities) for (const b of c.buildings) {
+      if (BUILDINGS[b].calm) continue; // calm is cheap next to the revolts its loss can start
+      const v = builtValue(g, c, b) / Math.max(0.1, g.upkeepOf(c, b));
+      if (v < wv) { wv = v; worst = [c, b]; }
+    }
+    if (worst && wv < 4) g.idleBuilding(worst[0], worst[1]);
+    return;
+  }
+  // idle calming buildings (from before this rule, or a captured city) wake as soon as the city stirs
+  for (const c of cities) for (const b in c.idleB || {}) {
+    if (BUILDINGS[b].calm && g.unrest(c).net > -2 && g.canWake(c, b).ok) { g.wakeBuilding(c, b); return; }
+  }
+  if (net <= 1 || pl.gold < reserve * 3) return;
+  let best = null, bv = 0;
+  for (const c of cities) for (const b in c.idleB || {}) {
+    const B = BUILDINGS[b];
+    const spare = g.laborers(c) + g.jobs(c).tiles.filter(t => !g.tiles[t].imp).length;
+    const v = SLOTS[b] ? (spare > 0 ? 2 : 0)
+      : B.calm ? (g.unrest(c).net > -2 ? 3 : 0)
+      : builtValue(g, c, b) - 0.5;
+    if (v > bv && g.canWake(c, b).ok) { bv = v; best = [c, b]; }
+  }
+  if (best && bv >= 1) g.wakeBuilding(best[0], best[1]);
+}
+
 function spend(g, pid, prof) {
   const pl = g.players[pid];
   researchAct(g, pid);
@@ -739,6 +778,7 @@ function spend(g, pid, prof) {
   // a fuller treasury accepts the steeper prices of hurrying several projects in one city
   pl.hurryMaxMult = threatened ? 2 : pl.gold > reserve * 4 ? 3 : pl.gold > reserve * 2 ? 2 : 1;
   upgradeAct(g, pid);
+  if (g.jobsOn()) manageBuildings(g, pid, reserve);
   for (let iter = 0; iter < 30; iter++) {
     const cities = g.cities.filter(c => c.owner === pid);
     if (!cities.length) return;
@@ -746,7 +786,8 @@ function spend(g, pid, prof) {
     const mil = units.filter(u => u.type !== 'settler').length;
     const settlers = units.filter(u => u.type === 'settler').length;
     const net = g.grossIncome(pid) - g.upkeep(pid);
-    const capLeft = Math.min(g.unitCap(pid) - units.length, net >= 3 || pl.gold > 40 ? 99 : 0);
+    // (jobs economy: soldiers cost food, not gold, so building upkeep doesn't hold back the army)
+    const capLeft = Math.min(g.unitCap(pid) - units.length, g.jobsOn() || net >= 3 || pl.gold > 40 ? 99 : 0);
     // jobs economy: soldiers eat, so the army grows only as far as spare food carries it
     // (one garrison per city is always allowed: each city feeds one soldier for free)
     const milLeft = g.jobsOn() ? Math.min(capLeft, Math.max(g.armyRoom(pid), cities.length - mil)) : capLeft;
@@ -901,7 +942,9 @@ function spend(g, pid, prof) {
             || cities.some(x => x.buildings.includes(b) && g.staffOf(x, b) < SLOTS[b].n))) continue; // not while one stands understaffed
           if (!g.canBuild(c, b).ok) continue;
           const full = (c.labor || 0) >= g.laborCap(c) * 0.6; // labor that would otherwise go to waste
-          const v = jobsBuildValue(g, c, b) + (full ? 1 : 0);
+          // every building costs gold each turn: a tight treasury builds only what pays its way
+          const tight = g.income(pid) < 0 || pl.gold < reserve;
+          const v = jobsBuildValue(g, c, b) - (tight ? 0.125 : 0.03) + (full && !tight ? 1 : 0);
           if (v > bv && (full || v >= 0.05)) { bv = v; best = [c, b]; }
         }
       }

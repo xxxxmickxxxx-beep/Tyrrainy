@@ -2801,7 +2801,7 @@ const jobsMethods = {
   },
   jobsKey(c) {
     const w = this.workable(c);
-    return `${c.owner}|${c.level}|${c.buildings.length}|${w.join(',')}|${w.map(t => this.tiles[t].imp || '').join(',')}|${c.focus || ''}|${c.pinv || 0}`;
+    return `${c.owner}|${c.level}|${c.buildings.join(',')}|${w.join(',')}|${w.map(t => this.tiles[t].imp || '').join(',')}|${c.focus || ''}|${c.pinv || 0}`;
   },
   staffOf(c, b) { return this.jobsOn() ? this.jobs(c).staff[b] || 0 : 0; },
   // citizens with no tile and no slot (only when the city has run out of land): 1 labor each
@@ -3107,8 +3107,107 @@ const jobsMethods = {
   },
 };
 
+// ---- src/buildings.js ----
+// Building upkeep and building states (jobs economy only). Mixed into Game.prototype.
+//  - Every building costs gold each turn: its build cost / 10 (so 5 labor -> 0.5, 9 -> 0.9).
+//    Each city carries FREE_PER_CITY of that for nothing, so a few buildings a city cost little.
+//  - A workshop or other job building with nobody working it pays half.
+//  - Idle (mothballed): no effect, half upkeep. Waking it costs a quarter of its build in labor.
+//  - Abandoned: no effect, no upkeep, but it decays: after ABANDON_DECAY turns it is gone.
+//    Restoring it before then costs half its build in labor (no goods).
+//  - A treasury that can't pay idles buildings: empty job buildings first, then the costliest.
+//    Calming buildings are never idled this way (that only feeds the deficit through unrest).
+
+
+
+const UPKEEP_PER_COST = 1 / 10;
+const FREE_PER_CITY = 1;
+const ABANDON_DECAY = 20;
+
+const buildingMethods = {
+  // gold a turn for one building in this city, as it stands now (active)
+  upkeepOf(c, b) {
+    const full = BUILDINGS[b].cost * UPKEEP_PER_COST;
+    return SLOTS[b] && !this.staffOf(c, b) ? full / 2 : full;
+  },
+  cityUpkeep(c) {
+    if (!this.jobsOn()) return 0;
+    let s = 0;
+    for (const b of c.buildings) s += this.upkeepOf(c, b);
+    for (const b in c.idleB || {}) s += BUILDINGS[b].cost * UPKEEP_PER_COST / 2;
+    return s;
+  },
+  buildingUpkeep(pid) {
+    if (!this.jobsOn()) return 0;
+    let s = 0;
+    for (const c of this.cities) if (c.owner === pid) s += Math.max(0, this.cityUpkeep(c) - FREE_PER_CITY);
+    return Math.round(s);
+  },
+  hasBuilding(c, b) { return c.buildings.includes(b) || !!c.idleB?.[b] || c.ruinB?.[b] != null; },
+
+  idleBuilding(c, b) {
+    if (!this.jobsOn() || !c.buildings.includes(b)) return { ok: false, why: 'Not active here' };
+    c.buildings = c.buildings.filter(x => x !== b);
+    (c.idleB ||= {})[b] = this.turn;
+    if (b === 'watchtower') this.updateVision(c.owner);
+    return { ok: true };
+  },
+  wakeCost(b) { return Math.ceil(BUILDINGS[b].cost / 4); },
+  canWake(c, b) {
+    if (!c.idleB?.[b] && c.ruinB?.[b] == null) return { ok: false, why: 'Not idle here' };
+    if (c.owner !== this.current) return { ok: false, why: 'Not your turn' };
+    const lim = this.buildBlock(c);
+    if (lim) return { ok: false, why: lim };
+    return this.workCheck(c, c.idleB?.[b] ? this.wakeCost(b) : this.restoreCost(b));
+  },
+  wakeBuilding(c, b) {
+    const chk = this.canWake(c, b);
+    if (!chk.ok) return chk;
+    this.payWork(c, chk);
+    if (c.idleB?.[b]) delete c.idleB[b]; else delete c.ruinB[b];
+    c.buildings.push(b);
+    if (b === 'watchtower') this.updateVision(c.owner);
+    return { ok: true };
+  },
+  abandonBuilding(c, b) {
+    if (!this.jobsOn()) return { ok: false, why: 'Only with the citizens-and-jobs economy' };
+    if (c.buildings.includes(b)) c.buildings = c.buildings.filter(x => x !== b);
+    else if (c.idleB?.[b]) delete c.idleB[b];
+    else return { ok: false, why: 'Not here' };
+    (c.ruinB ||= {})[b] = this.turn;
+    if (b === 'watchtower') this.updateVision(c.owner);
+    return { ok: true };
+  },
+  restoreCost(b) { return Math.ceil(BUILDINGS[b].cost / 2); },
+  decayLeft(c, b) { return ABANDON_DECAY - (this.turn - c.ruinB[b]); },
+
+  // once a turn, after income: decay ruins, and idle buildings while the treasury is in the red
+  buildingTick(pid) {
+    if (!this.jobsOn()) return;
+    const pl = this.players[pid];
+    for (const c of this.cities) if (c.owner === pid && c.ruinB) {
+      for (const b in c.ruinB) if (this.decayLeft(c, b) <= 0) {
+        delete c.ruinB[b];
+        this.addLog(`The abandoned ${BUILDINGS[b].name} in ${c.name} has fallen into ruin`, pid, c.idx);
+      }
+    }
+    if (pl.gold >= 0) return;
+    const rank = (c, b) => (SLOTS[b] && !this.staffOf(c, b) ? 0 : 1) * 100 - BUILDINGS[b].cost;
+    const all = this.cities.filter(c => c.owner === pid).flatMap(c => c.buildings.filter(b => !BUILDINGS[b].calm).map(b => ({ c, b })))
+      .sort((x, y) => rank(x.c, x.b) - rank(y.c, y.b));
+    let freed = 0;
+    for (const { c, b } of all) {
+      if (pl.gold + freed >= 0) break;
+      freed += this.upkeepOf(c, b) - BUILDINGS[b].cost * UPKEEP_PER_COST / 2;
+      this.idleBuilding(c, b);
+      this.addLog(`The treasury is empty: the ${BUILDINGS[b].name} in ${c.name} stands idle`, pid, c.idx);
+    }
+  },
+};
+
 // ---- src/game.js ----
 // Core rules. Pure logic, no DOM — runs in the browser and in node (for sims).
+
 
 
 
@@ -3392,7 +3491,7 @@ class Game {
   }
   // Armies cost upkeep: each city supports 2 units for free, every extra unit costs 1 gold per turn.
   upkeep(pid) {
-    if (this.jobsOn()) return 0; // jobs economy: armies eat food instead (feedArmy)
+    if (this.jobsOn()) return this.buildingUpkeep(pid); // jobs economy: armies eat food (feedArmy); buildings cost gold
     const n = this.units.filter(u => u.owner === pid).length;
     const free = this.cities.filter(c => c.owner === pid).length * 2;
     return Math.max(0, n - free);
@@ -3403,7 +3502,10 @@ class Game {
     return s;
   }
   // Net income; can go negative when subsidies outrun revenue.
-  income(pid) { return Math.max(0, this.grossIncome(pid) - this.upkeep(pid)) - this.subsidyCost(pid); }
+  income(pid) {
+    if (this.jobsOn()) return this.grossIncome(pid) - this.upkeep(pid) - this.subsidyCost(pid); // building upkeep can run a deficit
+    return Math.max(0, this.grossIncome(pid) - this.upkeep(pid)) - this.subsidyCost(pid);
+  }
 
   unitCap(pid) {
     let s = 0;
@@ -3493,7 +3595,7 @@ class Game {
 
   canBuild(city, b) {
     const B = BUILDINGS[b];
-    if (city.buildings.includes(b)) return { ok: false, why: 'Built' };
+    if (this.hasBuilding(city, b)) return { ok: false, why: city.buildings.includes(b) ? 'Built' : 'Idle or abandoned here' };
     if (B.jobsOnly && !this.jobsOn?.()) return { ok: false, why: 'Only with the citizens-and-jobs economy' };
     const lim = this.buildBlock(city);
     if (lim) return { ok: false, why: lim };
@@ -3549,7 +3651,7 @@ class Game {
   buildable(city) {
     return Object.keys(BUILDINGS).filter(b => {
       const B = BUILDINGS[b];
-      return !city.buildings.includes(b) && this.specialOk(city, b) && (!B.jobsOnly || this.jobsOn?.());
+      return !this.hasBuilding(city, b) && this.specialOk(city, b) && (!B.jobsOnly || this.jobsOn?.());
     });
   }
   // Specialty buildings belong to cities of that specialty. Under jobs, any city may build a Granary
@@ -4957,8 +5059,9 @@ class Game {
     if (pl.gold < 0) { // the treasury cannot cover subsidies: the most expensive lapse first
       const subs = this.cities.filter(c => c.owner === pl.id && c.subsidy >= 2).sort((a, b) => b.subsidy - a.subsidy);
       for (const c of subs) { if (pl.gold >= 0) break; pl.gold += SUBSIDIES[c.subsidy].cost; c.subsidy = 1; this.addLog(`The treasury is empty: subsidies in ${c.name} lapse`, pl.id, c.idx); }
-      pl.gold = Math.max(0, pl.gold);
     }
+    this.buildingTick(pl.id); // jobs economy: ruins decay; a treasury still in the red idles buildings
+    pl.gold = Math.max(0, pl.gold);
     // cities: integration
     for (const c of this.cities) {
       if (c.owner !== pl.id) continue;
@@ -5116,7 +5219,7 @@ class Game {
   }
 }
 
-Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, projectMethods, subjectMethods, jobsMethods);
+Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, buildingMethods, projectMethods, subjectMethods, jobsMethods);
 
 // ---- src/ai.js ----
 // Computer opponents. Greedy heuristics, fast enough for 8 tribes on huge maps.
@@ -5847,6 +5950,45 @@ function jobsBuildValue(g, c, b) {
   return v / B.cost;
 }
 
+// Jobs economy: idle a building that isn't earning its upkeep while the treasury runs a deficit,
+// and wake idle ones once there is gold to spare. One change a turn either way.
+function builtValue(g, c, b) {
+  const B = BUILDINGS[b], S = SLOTS[b];
+  if (S) return g.staffOf(c, b) ? 2 : 0;
+  if (B.calm) return g.unrest(c).net > -B.calm - 1 ? 3 : 0.3; // still holding the peace?
+  if (b === 'walls' || b === 'watchtower') return g.warsOf(c.owner).length || enemiesNear(g, c.owner, c.idx, 4) ? 3 : 0.6;
+  return 1.5;
+}
+function manageBuildings(g, pid, reserve) {
+  const pl = g.players[pid], net = g.income(pid);
+  const cities = g.cities.filter(c => c.owner === pid);
+  if (net < 0 && pl.gold < reserve * 2) {
+    let worst = null, wv = Infinity;
+    for (const c of cities) for (const b of c.buildings) {
+      if (BUILDINGS[b].calm) continue; // calm is cheap next to the revolts its loss can start
+      const v = builtValue(g, c, b) / Math.max(0.1, g.upkeepOf(c, b));
+      if (v < wv) { wv = v; worst = [c, b]; }
+    }
+    if (worst && wv < 4) g.idleBuilding(worst[0], worst[1]);
+    return;
+  }
+  // idle calming buildings (from before this rule, or a captured city) wake as soon as the city stirs
+  for (const c of cities) for (const b in c.idleB || {}) {
+    if (BUILDINGS[b].calm && g.unrest(c).net > -2 && g.canWake(c, b).ok) { g.wakeBuilding(c, b); return; }
+  }
+  if (net <= 1 || pl.gold < reserve * 3) return;
+  let best = null, bv = 0;
+  for (const c of cities) for (const b in c.idleB || {}) {
+    const B = BUILDINGS[b];
+    const spare = g.laborers(c) + g.jobs(c).tiles.filter(t => !g.tiles[t].imp).length;
+    const v = SLOTS[b] ? (spare > 0 ? 2 : 0)
+      : B.calm ? (g.unrest(c).net > -2 ? 3 : 0)
+      : builtValue(g, c, b) - 0.5;
+    if (v > bv && g.canWake(c, b).ok) { bv = v; best = [c, b]; }
+  }
+  if (best && bv >= 1) g.wakeBuilding(best[0], best[1]);
+}
+
 function spend(g, pid, prof) {
   const pl = g.players[pid];
   researchAct(g, pid);
@@ -5860,6 +6002,7 @@ function spend(g, pid, prof) {
   // a fuller treasury accepts the steeper prices of hurrying several projects in one city
   pl.hurryMaxMult = threatened ? 2 : pl.gold > reserve * 4 ? 3 : pl.gold > reserve * 2 ? 2 : 1;
   upgradeAct(g, pid);
+  if (g.jobsOn()) manageBuildings(g, pid, reserve);
   for (let iter = 0; iter < 30; iter++) {
     const cities = g.cities.filter(c => c.owner === pid);
     if (!cities.length) return;
@@ -5867,7 +6010,8 @@ function spend(g, pid, prof) {
     const mil = units.filter(u => u.type !== 'settler').length;
     const settlers = units.filter(u => u.type === 'settler').length;
     const net = g.grossIncome(pid) - g.upkeep(pid);
-    const capLeft = Math.min(g.unitCap(pid) - units.length, net >= 3 || pl.gold > 40 ? 99 : 0);
+    // (jobs economy: soldiers cost food, not gold, so building upkeep doesn't hold back the army)
+    const capLeft = Math.min(g.unitCap(pid) - units.length, g.jobsOn() || net >= 3 || pl.gold > 40 ? 99 : 0);
     // jobs economy: soldiers eat, so the army grows only as far as spare food carries it
     // (one garrison per city is always allowed: each city feeds one soldier for free)
     const milLeft = g.jobsOn() ? Math.min(capLeft, Math.max(g.armyRoom(pid), cities.length - mil)) : capLeft;
@@ -6022,7 +6166,9 @@ function spend(g, pid, prof) {
             || cities.some(x => x.buildings.includes(b) && g.staffOf(x, b) < SLOTS[b].n))) continue; // not while one stands understaffed
           if (!g.canBuild(c, b).ok) continue;
           const full = (c.labor || 0) >= g.laborCap(c) * 0.6; // labor that would otherwise go to waste
-          const v = jobsBuildValue(g, c, b) + (full ? 1 : 0);
+          // every building costs gold each turn: a tight treasury builds only what pays its way
+          const tight = g.income(pid) < 0 || pl.gold < reserve;
+          const v = jobsBuildValue(g, c, b) - (tight ? 0.125 : 0.03) + (full && !tight ? 1 : 0);
           if (v > bv && (full || v >= 0.05)) { bv = v; best = [c, b]; }
         }
       }
@@ -7717,7 +7863,8 @@ function cityPanel(c) {
     h += `</div>`;
     h += grandBlock(c);
     if (!c.capital && (game.canReleaseCity(c).ok || game.grantTargets(c).length)) h += `<h4>Indirect rule</h4><div class="opts"><button data-act="releasecity">Release or grant this city…<small>as a client realm, or to one of your subjects</small></button></div>`;
-    if (c.buildings.length) h += `<div class="desc">Built: ${c.buildings.map(b => BUILDINGS[b].name).join(', ')}</div>`;
+    if (game.jobsOn()) h += buildingsBlock(c);
+    else if (c.buildings.length) h += `<div class="desc">Built: ${c.buildings.map(b => BUILDINGS[b].name).join(', ')}</div>`;
     if (c.wonders?.length) h += `<div class="desc">Wonders: <b>${c.wonders.map(w => WONDERS[w].name).join(', ')}</b></div>`;
     // workable tiles summary
     const work = [];
@@ -7725,6 +7872,31 @@ function cityPanel(c) {
     if (work.length) h += `<div class="desc">Tip: click tiles in this city's border to build improvements (${[...new Set(work)].map(k => IMPROVEMENTS[k].name).join(', ')}).</div>`;
   } else if (c.buildings.length) h += `<div class="desc">Buildings: ${c.buildings.map(b => BUILDINGS[b].name).join(', ')}</div>`;
   return h;
+}
+
+// Jobs economy: each building's upkeep, with idle / abandon / wake / restore
+function buildingsBlock(c) {
+  const idle = Object.keys(c.idleB || {}), ruin = Object.keys(c.ruinB || {});
+  if (!c.buildings.length && !idle.length && !ruin.length) return '';
+  const g1 = n => (Math.round(n * 10) / 10).toString();
+  let h = `<h4>Buildings <small>upkeep ${g1(game.cityUpkeep(c))} gold/turn, first 1 free</small></h4><div class="opts">`;
+  for (const b of c.buildings) {
+    h += `<div class="desc"><b>${BUILDINGS[b].name}</b> <small>${g1(game.upkeepOf(c, b))} gold</small> `
+      + `<button data-act="idleb" data-k="${b}" title="Stops working; pays half upkeep">Idle</button> `
+      + `<button data-act="abandonb" data-k="${b}" title="No upkeep; falls into ruin after 20 turns unless restored">Abandon</button></div>`;
+  }
+  for (const b of idle) {
+    const chk = game.canWake(c, b);
+    h += `<div class="desc"><b>${BUILDINGS[b].name}</b> <small>idle, ${g1(BUILDINGS[b].cost / 20)} gold</small> `
+      + `<button data-act="wakeb" data-k="${b}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">Wake ${workLabel(game.wakeCost(b), chk)}</button> `
+      + `<button data-act="abandonb" data-k="${b}">Abandon</button></div>`;
+  }
+  for (const b of ruin) {
+    const chk = game.canWake(c, b);
+    h += `<div class="desc"><b>${BUILDINGS[b].name}</b> <small>abandoned, ruined in ${game.decayLeft(c, b)} turns</small> `
+      + `<button data-act="wakeb" data-k="${b}" ${chk.ok ? '' : 'disabled'} title="${esc(chk.why || '')}">Restore ${workLabel(game.restoreCost(b), chk)}</button></div>`;
+  }
+  return h + `</div>`;
 }
 
 // Grand projects: once per tribe, begun at a site, fed by every connected city's labor
@@ -7870,6 +8042,12 @@ function panelAction(d) {
   if (d.act === 'staff') { const r = game.pinStaff(game.cityById(sel.id), d.k, +d.d); if (!r.ok) toast(r.why); refreshAll(); return; }
   if (d.act === 'clearpins') { game.clearPins(game.cityById(sel.id)); refreshAll(); return; }
   if (d.act === 'pintile') { const tl = game.tiles[sel.idx]; const r = game.togglePinTile(game.cityById(tl.ownerCity), sel.idx); if (!r.ok) toast(r.why); refreshAll(); return; }
+  if (d.act === 'idleb' || d.act === 'abandonb' || d.act === 'wakeb') {
+    const c = game.cityById(sel.id);
+    if (d.act === 'abandonb' && !confirm(`Abandon the ${BUILDINGS[d.k].name}? It falls into ruin in 20 turns unless restored.`)) return;
+    const r = d.act === 'idleb' ? game.idleBuilding(c, d.k) : d.act === 'abandonb' ? game.abandonBuilding(c, d.k) : game.wakeBuilding(c, d.k);
+    if (!r.ok) toast(r.why); refreshAll(); return;
+  }
   if (d.act === 'cancelgoto') { const u = selUnit(); if (u) u.goto = null; select(sel); return; }
   if (d.act === 'train') {
     const c = game.cityById(sel.id);
@@ -8553,7 +8731,7 @@ function showHelp() {
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
   <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
-  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary, which any city can build; plains cities also get +1 food per worked farm from theirs); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 5 unrest for comforts and 4 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works one tile of the city's land or one building slot (workshop, Lumber Mill, Shrine, Market). Every tile yields only while someone works it: bare land gives a little (plains 2 food, hills 2 labor, forest 1 food + 1 labor, and so on; a river adds 1 food), improvements give more. Labor builds units, buildings and improvements. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. Only so much food a turn turns into people: the growth cap is the city's size (a level 7 city up to 7 a turn), and half of it depends on needs, a quarter each for comforts and luxuries met (Growth focus ignores needs). Food past it goes to the national stockpile, which keeps one turn's surplus (at least 4, +5 per Granary, which any city can build; plains cities also get +1 food per worked farm from theirs); the rest is sold along your trade routes to partners short of food, and what no one buys spoils. Some improvements draw inputs from the stockpile each turn: a <b>Large Farm</b> (upgrade of a Farm, Irrigation) and a <b>Mine</b> use 1 plank for their bonus; timber (or stone, for farms) will do for half the bonus, and with nothing they give only their base yield. A <b>Lumber Mill</b> saws timber into planks; a mine with no ore digs 1 labor (2 when supplied). Soldiers eat food from the stockpile instead of gold: each city feeds one, the rest eat 1 per 2 units, and a hungry army fights weaker and, after 3 turns, loses its cheapest unit each turn. Cities learn a little from the kinds of goods they used in the last 5 turns. Ruins may hold survivors who join your nearest city. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Losing goods people are used to hurts more: up to 5 unrest for comforts and 4 for luxuries, fading over about 20 turns as they get used to less. A city that makes or digs a comfort or luxury it wants, and still goes short, resents seeing it sent elsewhere (up to 2). Restless cities lose 10% of their labor and goods per point of unrest above 2. Each comfort your realm keeps fully supplied lets it hold 1 more city before sprawl unrest, each luxury 2 more, so a realm that loses its goods feels it everywhere at once. A realm short of a good for 5 turns looks to those who have it: it trades if it can, a much stronger one demands it as a levy (3 a turn for 10 turns), and a long shortage or a refusal can lead to war. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities. Buildings cost gold upkeep each turn: a tenth of their build cost (a 5-labor building costs 0.5), half for a job building nobody works, with the first 1 gold in each city free. From a city's panel you can <b>idle</b> a building (it stops working and pays half upkeep; waking it costs a quarter of its build in labor) or <b>abandon</b> it (no upkeep, but it falls into ruin after 20 turns; restoring it before then costs half its build). An empty treasury idles buildings on its own, empty job buildings first, then the costliest; calming buildings are spared.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
   <li>Your unit cap is the sum of (city level + 1). ${game?.jobsOn?.() ? 'In the jobs economy units cost no gold: they eat food (see above).' : 'Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.'}</li></ul>
   <h3>Labor</h3>

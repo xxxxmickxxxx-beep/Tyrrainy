@@ -105,7 +105,7 @@ export const jobsMethods = {
   },
   jobsKey(c) {
     const w = this.workable(c);
-    return `${c.owner}|${c.level}|${c.buildings.length}|${w.join(',')}|${w.map(t => this.tiles[t].imp || '').join(',')}|${c.focus || ''}|${c.pinv || 0}`;
+    return `${c.owner}|${c.level}|${c.buildings.join(',')}|${w.join(',')}|${w.map(t => this.tiles[t].imp || '').join(',')}|${c.focus || ''}|${c.pinv || 0}`;
   },
   staffOf(c, b) { return this.jobsOn() ? this.jobs(c).staff[b] || 0 : 0; },
   // citizens with no tile and no slot (only when the city has run out of land): 1 labor each

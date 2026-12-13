@@ -11,6 +11,7 @@ import { economyMethods } from './economy.js';
 import { tradeMethods } from './trade.js';
 import { vassalMethods } from './vassals.js';
 import { upkeepMethods } from './upkeep.js';
+import { buildingMethods } from './buildings.js';
 import { projectMethods } from './projects.js';
 import { subjectMethods } from './subjects.js';
 import { jobsMethods, SLOTS } from './jobs.js';
@@ -285,7 +286,7 @@ export class Game {
   }
   // Armies cost upkeep: each city supports 2 units for free, every extra unit costs 1 gold per turn.
   upkeep(pid) {
-    if (this.jobsOn()) return 0; // jobs economy: armies eat food instead (feedArmy)
+    if (this.jobsOn()) return this.buildingUpkeep(pid); // jobs economy: armies eat food (feedArmy); buildings cost gold
     const n = this.units.filter(u => u.owner === pid).length;
     const free = this.cities.filter(c => c.owner === pid).length * 2;
     return Math.max(0, n - free);
@@ -296,7 +297,10 @@ export class Game {
     return s;
   }
   // Net income; can go negative when subsidies outrun revenue.
-  income(pid) { return Math.max(0, this.grossIncome(pid) - this.upkeep(pid)) - this.subsidyCost(pid); }
+  income(pid) {
+    if (this.jobsOn()) return this.grossIncome(pid) - this.upkeep(pid) - this.subsidyCost(pid); // building upkeep can run a deficit
+    return Math.max(0, this.grossIncome(pid) - this.upkeep(pid)) - this.subsidyCost(pid);
+  }
 
   unitCap(pid) {
     let s = 0;
@@ -386,7 +390,7 @@ export class Game {
 
   canBuild(city, b) {
     const B = BUILDINGS[b];
-    if (city.buildings.includes(b)) return { ok: false, why: 'Built' };
+    if (this.hasBuilding(city, b)) return { ok: false, why: city.buildings.includes(b) ? 'Built' : 'Idle or abandoned here' };
     if (B.jobsOnly && !this.jobsOn?.()) return { ok: false, why: 'Only with the citizens-and-jobs economy' };
     const lim = this.buildBlock(city);
     if (lim) return { ok: false, why: lim };
@@ -442,7 +446,7 @@ export class Game {
   buildable(city) {
     return Object.keys(BUILDINGS).filter(b => {
       const B = BUILDINGS[b];
-      return !city.buildings.includes(b) && this.specialOk(city, b) && (!B.jobsOnly || this.jobsOn?.());
+      return !this.hasBuilding(city, b) && this.specialOk(city, b) && (!B.jobsOnly || this.jobsOn?.());
     });
   }
   // Specialty buildings belong to cities of that specialty. Under jobs, any city may build a Granary
@@ -1850,8 +1854,9 @@ export class Game {
     if (pl.gold < 0) { // the treasury cannot cover subsidies: the most expensive lapse first
       const subs = this.cities.filter(c => c.owner === pl.id && c.subsidy >= 2).sort((a, b) => b.subsidy - a.subsidy);
       for (const c of subs) { if (pl.gold >= 0) break; pl.gold += SUBSIDIES[c.subsidy].cost; c.subsidy = 1; this.addLog(`The treasury is empty: subsidies in ${c.name} lapse`, pl.id, c.idx); }
-      pl.gold = Math.max(0, pl.gold);
     }
+    this.buildingTick(pl.id); // jobs economy: ruins decay; a treasury still in the red idles buildings
+    pl.gold = Math.max(0, pl.gold);
     // cities: integration
     for (const c of this.cities) {
       if (c.owner !== pl.id) continue;
@@ -2009,4 +2014,4 @@ export class Game {
   }
 }
 
-Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, projectMethods, subjectMethods, jobsMethods);
+Object.assign(Game.prototype, diplomacyMethods, economyMethods, tradeMethods, vassalMethods, upkeepMethods, buildingMethods, projectMethods, subjectMethods, jobsMethods);
