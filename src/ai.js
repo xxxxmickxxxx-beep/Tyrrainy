@@ -759,7 +759,7 @@ function spend(g, pid, prof) {
     const wantCities = Math.min(14, Math.round((3 + g.turn / 5) * prof.expansion)) - restless * 2;
     if (settlers < 2 && cities.length + settlers < wantCities && capLeft > 0 && mil >= Math.min(2, cities.length)) {
       // under jobs a settler costs a citizen: only cities of 3 or more give one up
-      const c = cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= 3)).sort((a, b) => b.level - a.level)[0];
+      const c = cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= (g.settings.aiSettlerMin ?? 3))).sort((a, b) => b.level - a.level)[0];
       if (c) {
         if (g.train(c, 'settler').ok) continue;
         // not enough labor yet: this city saves for the settler instead of spending on other things
@@ -774,7 +774,7 @@ function spend(g, pid, prof) {
     if (colonists === 0 && settlers <= 1 && pl.colonial > 0.35 && g.tribeRoom() >= 3 && cities.length >= Math.min(6, wantCities - 1) && capLeft > 0 && pl.gold > 20
       && g.turn - (pl.lastColony ?? -99) >= 8 / pl.colonial && g.vassalsOf(pid).length < 1 + Math.floor(cities.length / 4)) {
       const site = colonySite(g, pid);
-      const c = site != null && cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= 3)).sort((a, b) => g.dist(a.idx, site) - g.dist(b.idx, site))[0];
+      const c = site != null && cities.filter(c => !g.unitAt(c.idx) && (!g.jobsOn() || c.level >= (g.settings.aiSettlerMin ?? 3))).sort((a, b) => g.dist(a.idx, site) - g.dist(b.idx, site))[0];
       if (c) {
         const r = g.train(c, 'settler');
         if (r.ok) { r.unit.colony = true; r.unit.goal = site; pl.lastColony = g.turn; continue; }
@@ -825,8 +825,14 @@ function spend(g, pid, prof) {
     for (const [prod, R] of Object.entries(RECIPES)) {
       const have = cities.filter(c => c.buildings.includes(R.building)).length;
       const st = g.stock(pid);
-      const canFeed = Object.keys(R.inputs).some(k => st[k] > 0 || (pl.lastProd?.[k] || 0) > 0) || g.routesOf(pid).length > 0;
-      if (have >= Math.max(1, Math.ceil(cities.length / 6)) || !canFeed) continue;
+      const canFeed = g.jobsOn()
+        // jobs: every input piling up at home (not all used already), or for sale from a trade partner
+        ? Object.keys(R.inputs).every(k => st[k] >= 2 || g.routesOf(pid).some(r => g.surplus(r.a === pid ? r.b : r.a, k) > 0))
+        : Object.keys(R.inputs).some(k => st[k] > 0 || (pl.lastProd?.[k] || 0) > 0) || g.routesOf(pid).length > 0;
+      // jobs economy: a good the cities are short of is worth a second round of workshops
+      const short = g.jobsOn() && g.goodDemand(pid, prod) > (pl.lastMade?.[prod] || 0) + 1
+        && !cities.some(x => x.buildings.includes(R.building) && g.staffOf(x, R.building) < SLOTS[R.building].n);
+      if (have >= Math.max(1, Math.ceil(cities.length / 6)) * (short ? 2 : 1) || !canFeed) continue;
       // under jobs a workshop needs free hands: pick the city with the most laborers
       const c = cities.filter(c => g.isConnected(c) && g.canBuild(c, R.building).ok && (!g.jobsOn() || g.laborers(c) >= 1))
         .sort((a, b) => g.jobsOn() ? g.laborers(b) - g.laborers(a) || b.level - a.level : b.level - a.level)[0];
@@ -845,7 +851,11 @@ function spend(g, pid, prof) {
       for (const c of cities) {
         if (c === saving) continue;
         for (const b of g.buildable(c)) {
-          if (Object.values(RECIPES).some(R => R.building === b)) continue;
+          // a further workshop competes on value only while its product is short and its
+          // inputs are piling up unused
+          const prod = Object.keys(RECIPES).find(p => RECIPES[p].building === b), R = RECIPES[prod];
+          if (R && (Object.keys(R.inputs).some(k => g.stock(pid)[k] < 4) || g.goodDemand(pid, prod) <= (pl.lastMade?.[prod] || 0) || g.stock(pid)[prod] >= g.stockCap(pid) / 2
+            || cities.some(x => x.buildings.includes(b) && g.staffOf(x, b) < SLOTS[b].n))) continue; // not while one stands understaffed
           if (!g.canBuild(c, b).ok) continue;
           const full = (c.labor || 0) >= g.laborCap(c) * 0.6; // labor that would otherwise go to waste
           const v = jobsBuildValue(g, c, b) + (full ? 1 : 0);

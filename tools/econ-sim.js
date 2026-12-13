@@ -11,7 +11,7 @@ const args = Object.fromEntries(process.argv.slice(2).map(a => a.split('=')));
 const size = args.size || 'tiny', turns = +(args.turns || 300), economy = args.economy || 'jobs';
 const seed = args.seed || 'econ', frameEvery = +(args.frame || 5);
 const t0 = Date.now();
-const g = Game.create({ economy, size, players: +(args.players || 4), humans: 0, seed, mapType: args.type || 'continents', turnLimit: turns });
+const g = Game.create({ economy, size, players: +(args.players || 4), humans: 0, seed, mapType: args.type || 'continents', turnLimit: turns, ...(args.settlerMin ? { aiSettlerMin: +args.settlerMin } : {}) });
 const jobs = economy === 'jobs';
 const terr = Object.keys(TERRAIN);
 const out = {
@@ -40,6 +40,15 @@ function sampleTurn() {
     const prod = p.lastProd || {}, made = p.lastMade || {};
     const goods = GOOD_KEYS.filter(k => k !== 'food').reduce((a, k) => a + (prod[k] || 0) + (made[k] || 0), 0);
     let food = 0, eat = 0, laborers = 0, specialists = 0, worked = 0, hungry = 0, stored = 0;
+    let cW = 0, cG = 0, lW = 0, lG = 0, restless = 0, rioting = 0; // basket fill weighted by want
+    for (const c of cs) {
+      const B = c.basket;
+      if (B) for (const [k, w] of Object.entries(B.want)) {
+        const tier = ['spice', 'finery'].includes(k) ? 'l' : 'c';
+        if (tier === 'c') { cW += w; cG += B.got[k] || 0; } else { lW += w; lG += B.got[k] || 0; }
+      }
+      if (g.rioting(c)) rioting++; else if (g.unrest(c).net > 0) restless++;
+    }
     for (const c of cs) {
       if (jobs) {
         food += g.cityFood(c); eat += g.foodUse(c);
@@ -62,12 +71,16 @@ function sampleTurn() {
       gold: Math.round(p.gold), income: g.income(p.id),
       know: +g.knowledgeRate(p.id).toFixed?.(1) || 0, techs: p.techs.length,
       labor: Math.round(cs.reduce((a, c) => a + g.laborRate(c), 0)),
-      laborers, specialists, worked, hungry,
+      laborers, specialists, worked, hungry, restless, rioting,
+      comfort: cW ? +(cG / cW).toFixed(2) : null, luxury: lW ? +(lG / lW).toFixed(2) : null,
+      made: Object.fromEntries(Object.entries(made).filter(([, n]) => n)),
       units: g.units.filter(u => u.owner === p.id).length,
       wars: g.players.filter(q => q.id !== p.id && q.alive && g.hasMet(p.id, q.id) && g.relation(p.id, q.id).state === 'war').length,
       vassal: g.isVassal(p.id) ? 1 : 0,
     });
   }
+  row.trade = (g.routes || []).reduce((a, r) => a + Object.values(r.last?.ab || {}).reduce((x, y) => x + y, 0) + Object.values(r.last?.ba || {}).reduce((x, y) => x + y, 0), 0);
+  row.routes = (g.routes || []).length;
   out.series.push(row);
 }
 function frame() {

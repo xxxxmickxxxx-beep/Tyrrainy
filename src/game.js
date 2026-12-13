@@ -384,6 +384,7 @@ export class Game {
   canBuild(city, b) {
     const B = BUILDINGS[b];
     if (city.buildings.includes(b)) return { ok: false, why: 'Built' };
+    if (B.jobsOnly && !this.jobsOn?.()) return { ok: false, why: 'Only with the citizens-and-jobs economy' };
     const lim = this.buildBlock(city);
     if (lim) return { ok: false, why: lim };
     if (this.rioting(city) && !B.calm) return { ok: false, why: 'City is rioting (only compliance buildings)' };
@@ -436,7 +437,7 @@ export class Game {
   buildable(city) {
     return Object.keys(BUILDINGS).filter(b => {
       const B = BUILDINGS[b];
-      return !city.buildings.includes(b) && (!B.special || B.special === city.specialty);
+      return !city.buildings.includes(b) && (!B.special || B.special === city.specialty) && (!B.jobsOnly || this.jobsOn?.());
     });
   }
   build(city, b) {
@@ -486,14 +487,22 @@ export class Game {
     if (aff >= 2) pressure.push([AFFINITY[aff].name, aff - 1]);
     if (city.riotUntil != null && this.turn <= city.riotUntil) pressure.push(['Festival riot', 2]);
     if (city.hunger > 0) pressure.push(['Hunger', Math.ceil(2 * city.hunger)]);
-    if (city.level >= 6 && !(city.lux?.length)) pressure.push(['Wants luxuries', 1]);
+    const B = this.jobsOn?.() ? city.basket : null;
+    if (B) {
+      // jobs economy: comforts unmet press on the city; luxuries calm it
+      if (B.comfort != null && B.comfort < 1) pressure.push(['Short of comforts (' + this.basketText(city, 'comfort') + ')', Math.ceil(2 * (1 - B.comfort) - 1e-9)]);
+    } else if (city.level >= 6 && !(city.lux?.length)) pressure.push(['Wants luxuries', 1]);
     if (city.capital) calm.push(['Capital', 3]);
     if (aff === 0) calm.push(['Homeland', 1]);
     const gar = this.unitAt(city.idx);
     if (gar && gar.owner === pid && gar.type !== 'settler') calm.push(['Garrison', 1]);
     for (const b of city.buildings) if (BUILDINGS[b].calm) calm.push([BUILDINGS[b].name, BUILDINGS[b].calm]);
     if (city.subsidy) calm.push([SUBSIDIES[city.subsidy].name, SUBSIDIES[city.subsidy].calm]);
-    if (city.lux?.length) calm.push(['Luxuries (' + city.lux.join(', ') + ')', city.lux.length]);
+    if (B) {
+      if (B.comfort === 1) calm.push(['Comforts met', 1]);
+      const l = B.luxury != null ? Math.floor(2 * B.luxury + 1e-9) : 0;
+      if (l) calm.push(['Luxuries (' + this.basketText(city, 'luxury') + ')', l]);
+    } else if (city.lux?.length) calm.push(['Luxuries (' + city.lux.join(', ') + ')', city.lux.length]);
     const fest = city.festivalUntil != null && this.turn <= city.festivalUntil;
     if (fest) calm.push(['Festival', 2]);
     const P = pressure.reduce((a, x) => a + x[1], 0), C = calm.reduce((a, x) => a + x[1], 0);

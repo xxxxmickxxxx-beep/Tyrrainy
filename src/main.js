@@ -8,7 +8,7 @@ import { PRICE } from './trade.js';
 import { SLOTS, FOCUS } from './jobs.js';
 import {
   TERRAIN, SPECIALTY, SPECIALTY_KEYS, KIN_DIST, AFFINITY, UNITS, IMPROVEMENTS, BUILDINGS, WONDERS, TECHS, RESOURCES, TEMPERAMENTS, SUBSIDIES, SENSITIVITY,
-  STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, RECIPES, LUXURIES, GROUPS, goodName, impYield, GRAND,
+  STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, RECIPES, LUXURIES, BASKET, GROUPS, goodName, impYield, GRAND,
 } from './data.js';
 
 const $ = (id) => document.getElementById(id);
@@ -624,8 +624,27 @@ function bdesc(b) {
   const B = BUILDINGS[b];
   if (!game.jobsOn()) return B.desc;
   let d = B.desc.replace(/\+(\d) pop/g, '+$1 pop worth of food').replace("doubles the city's food", '+1 food on every worked food tile');
-  if (SLOTS[b]) d += ` Employs up to ${SLOTS[b].n} ${SLOTS[b].job.toLowerCase()}${SLOTS[b].n > 1 ? 's' : ''}${SLOTS[b].makes ? ': each one runs one conversion' : ''}.`;
+  const S = SLOTS[b], R = S?.makes && RECIPES[S.makes];
+  if (R) d = `Each of up to ${S.n} ${S.job.toLowerCase()}s turns ${Object.entries(R.inputs).map(([k, q]) => `${q} ${STRATEGIC[k].name.toLowerCase()}`).join(' + ')} into ${R.jobsOut || 1} ${STRATEGIC[S.makes].name.toLowerCase()} a turn.`;
+  else if (S) d += ` Employs up to ${S.n} ${S.job.toLowerCase()}${S.n > 1 ? 's' : ''}.`;
   return d;
+}
+// What the city consumes (jobs economy): comforts unmet raise unrest, luxuries met calm it.
+function basketBlock(c) {
+  const B = c.basket, f = n => (Math.round(n * 10) / 10).toString();
+  const first = Math.min(...BASKET.map(b => b.from));
+  if (!B || (B.comfort == null && B.luxury == null)) return `<div class="row"><span>Consumes</span><span class="dim">nothing yet (comforts from level ${first})</span></div>`;
+  const tier = (t, label) => {
+    const ks = BASKET.filter(b => b.tier === t && B.want[b.good]);
+    if (!ks.length) { const n = Math.min(...BASKET.filter(b => b.tier === t).map(b => b.from)); return `<div class="row"><span>${label}</span><span class="dim">from level ${n}</span></div>`; }
+    const fill = B[t];
+    const eff = t === 'comfort' ? (fill >= 1 - 1e-9 ? '<b style="color:#7ddc6a">−1 unrest</b>' : `<b style="color:#ff9a60">+${Math.ceil(2 * (1 - fill) - 1e-9)} unrest</b>`)
+      : (Math.floor(2 * fill + 1e-9) ? `<b style="color:#7ddc6a">−${Math.floor(2 * fill + 1e-9)} unrest</b>` : '<span class="dim">no effect</span>');
+    return `<div class="row"><span>${label}</span><span>${ks.map(b => `${f(B.got[b.good] || 0)}/${f(B.want[b.good])} ${STRATEGIC[b.good].name.toLowerCase()}`).join(', ')} · ${eff}</span></div>`;
+  };
+  let h = tier('comfort', 'Comforts') + tier('luxury', 'Luxuries');
+  if (!game.isConnected(c)) h += `<div class="desc dim">Cut off: it gets nothing from the stockpile.</div>`;
+  return h;
 }
 function citizensBlock(c, canAct) {
   const j = game.jobs(c);
@@ -657,7 +676,7 @@ function citizensBlock(c, canAct) {
   const rows = Object.entries(byImp).map(([k, e]) => `${e.n}× ${IMPROVEMENTS[k].name}${e.pinned ? ` <span title="pinned">📌${e.pinned > 1 ? e.pinned : ''}</span>` : ''} <span class="dim">(${Object.entries(e.out).map(([g, n]) => `+${n} ${STRATEGIC[g].name.toLowerCase()}`).join(', ')})</span>`);
   for (const b of game.slotsIn(c)) {
     const S = SLOTS[b], n = j.staff[b] || 0, pin = c.pins?.staff?.[b] || 0;
-    const what = S.makes ? `makes ${n} ${STRATEGIC[S.makes].name.toLowerCase()}` : S.gold ? `+${S.gold * n} gold` : `+${S.knowledge * n} knowledge`;
+    const what = S.makes ? `makes ${n * (RECIPES[S.makes].jobsOut || 1)} ${STRATEGIC[S.makes].name.toLowerCase()}` : S.gold ? `+${S.gold * n} gold` : `+${S.knowledge * n} knowledge`;
     rows.push(`${S.job}s at the ${BUILDINGS[b].name}: <b>${n}</b>/${S.n} <span class="dim">(${what})</span>${pin ? ` <span title="pinned">📌${pin}</span>` : ''}${canAct ? ` <button data-act="staff" data-k="${b}" data-d="-1" title="Pin one fewer (the governor may still staff it)">−</button><button data-act="staff" data-k="${b}" data-d="1" title="Keep at least one more citizen here">+</button>` : ''}`);
   }
   const lab = game.laborers(c);
@@ -703,7 +722,8 @@ function cityPanel(c) {
     const fd = game.jobsOn() ? 0 : game.foodDemand(c);
     if (game.jobsOn()) h += citizensBlock(c, mine && myTurn());
     if (fd) h += `<div class="row"><span>Food</span><span>eats ${fd}/turn${c.hunger > 0 ? ` · <b style="color:${c.hunger > 0.3 ? '#ff7050' : '#e0c050'}">${Math.round(c.hunger * 100)}% unfed${c.hunger > 0.3 ? ', not growing' : ''}</b>` : ' · fed'}</span></div>`;
-    if (c.level >= 4) h += `<div class="row"><span>Luxuries</span><span>${c.lux?.length ? c.lux.map(k => STRATEGIC[k].name).join(', ') : '<span class="dim">none</span>'}</span></div>`;
+    if (game.jobsOn()) h += basketBlock(c);
+    else if (c.level >= 4) h += `<div class="row"><span>Luxuries</span><span>${c.lux?.length ? c.lux.map(k => STRATEGIC[k].name).join(', ') : '<span class="dim">none</span>'}</span></div>`;
     const cp = game.cityProduction(c);
     if (Object.keys(cp).length) h += `<div class="row"><span>Goods</span><span>${Object.entries(cp).map(([k, n]) => `+${n} ${STRATEGIC[k].name.toLowerCase()}`).join(', ')}</span></div>`;
     if (!game.isConnected(c)) h += `<div class="desc" style="color:#ff9a60"><b>Cut off from the capital.</b> Its goods can't reach your stockpile, and it can't use the stockpile to train or build. Clear the enemies or hostile land between them.</div>`;
@@ -1233,15 +1253,19 @@ function showGoods() {
   const st = game.stock(pid), prod = game.production(pid), need = { ...game.supplyNeed(pid) }, lost = game.stranded(pid), cap = game.stockCap(pid);
   for (const gk of Object.keys(GROUPS)) if (need[gk]) { const m = game.preferredMember(pid, gk); need[m] = (need[m] || 0) + need[gk]; }
   let h = `<h2>Strategic goods <button id="btnChains" style="float:right;margin-right:40px;font-size:13px">Production chains (P)</button></h2><p class="dim">Goods come from deposits worked by improvements (at most 2 of a good per city, doubled by its specialty building) and flow into one national stockpile (cap ${cap}: 8 + 2 per city), but only from cities connected to your capital. They are spent to train advanced units and raise buildings, and every 4 units that needed a good keep consuming 1 per turn as supply. Cities of level 3+ <b>eat</b> food (level − 2 each). Hungry cities stop growing and grow restless, and cut-off cities eat only what they grow. Cities of level 4+ take one of each <b>luxury</b> (cloth, spice), largest first, and each calms them by 1. Cities of level 6+ with none grumble.</p>`;
-  h += `<table class="tribes"><tr><th>Good</th><th>Stock</th><th>Produced</th><th>Made / used</th><th>Army supply</th><th>Cities eat</th><th>Stranded</th><th>Comes from</th><th>Used by</th></tr>`;
+  if (game.jobsOn()) h = h.replace(/Cities of level 3\+ <b>eat<\/b>.*?grumble\./, `Cities draw food from the stockpile only when their own farms fall short. Cities also consume goods by size: <b>comforts</b> (${BASKET.filter(b => b.tier === 'comfort').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}) and <b>luxuries</b> (${BASKET.filter(b => b.tier === 'luxury').map(b => `${STRATEGIC[b.good].name.toLowerCase()} from level ${b.from}`).join(', ')}). Each good is shared out in proportion to what cities want. Unmet comforts raise unrest by up to 2 and fully met ones calm by 1; luxuries calm by up to 2.`);
+  h += `<table class="tribes"><tr><th>Good</th><th>Stock</th><th>Produced</th><th>Made / used</th><th>Army supply</th><th>Cities ${game.jobsOn() ? 'use' : 'eat'}</th><th>Stranded</th><th>Comes from</th><th>Used by</th></tr>`;
   for (const k of GOOD_KEYS) {
+    if (!game.jobsOn() && RECIPES[k]?.jobs) continue;
     const G = STRATEGIC[k];
     const inGroup = Object.entries(GROUPS).filter(([, ms]) => ms.includes(k)).map(([gk]) => gk);
     const users = [...Object.entries(UNITS).filter(([, U]) => U.needs?.[k] || inGroup.some(gk => U.needs?.[gk])).map(([, U]) => U.name + (U.needs?.[k] ? '' : '*')), ...Object.entries(BUILDINGS).filter(([, B]) => B.needs?.[k]).map(([, B]) => B.name), ...Object.entries(RECIPES).filter(([, R]) => R.inputs[k]).map(([p]) => '→ ' + STRATEGIC[p].name)];
     if (k === 'food') users.unshift('cities of level 3+ (level − 2 each)');
-    if (LUXURIES.includes(k)) users.unshift('cities of level 4+ (1 each, −1 unrest)');
+    const bk = game.jobsOn() && BASKET.find(b => b.good === k);
+    if (bk) users.unshift(`cities of level ${bk.from}+ (1 per ${Math.round(1 / bk.per)} citizens, a ${bk.tier})`);
+    else if (!game.jobsOn() && LUXURIES.includes(k)) users.unshift('cities of level 4+ (1 each, −1 unrest)');
     const srcCities = game.cities.filter(c => c.owner === pid && game.cityProduction(c)[k]).map(c => `${esc(c.name)}${game.isConnected(c) ? '' : ' ⚠'}`);
-    h += `<tr><td><i style="display:inline-block;width:10px;height:10px;background:${G.color};border:1px solid #111;margin-right:5px"></i><b>${G.name}</b></td><td>${st[k]}</td><td>+${prod[k]}</td><td>${pl.lastMade?.[k] ? '+' + pl.lastMade[k] : pl.lastUsed?.[k] ? '−' + pl.lastUsed[k] : '—'}</td><td>${need[k] ? '−' + need[k] : '—'}${pl.unsupplied?.[k] ? ' <b style="color:#ff8060">short!</b>' : ''}</td><td>${k === 'food' ? `−${pl.lastEaten || 0} <span class="dim">of ${game.goodDemand(pid, 'food') - (need.food || 0)} wanted</span>` : LUXURIES.includes(k) ? `−${pl.lastLux?.[k] || 0} <span class="dim">of ${game.cities.filter(c => c.owner === pid && c.level >= 4).length} wanted</span>` : '—'}</td><td>${lost[k] ? `<span style="color:#ff9a60">${lost[k]} lost</span>` : '—'}</td><td class="dim">${srcCities.join(', ') || G.from}</td><td class="dim">${users.join(', ')}</td></tr>`;
+    h += `<tr><td><i style="display:inline-block;width:10px;height:10px;background:${G.color};border:1px solid #111;margin-right:5px"></i><b>${G.name}</b></td><td>${st[k]}</td><td>+${prod[k]}</td><td>${pl.lastMade?.[k] ? '+' + pl.lastMade[k] : pl.lastUsed?.[k] ? '−' + pl.lastUsed[k] : '—'}</td><td>${need[k] ? '−' + need[k] : '—'}${pl.unsupplied?.[k] ? ' <b style="color:#ff8060">short!</b>' : ''}</td><td>${k === 'food' ? `−${pl.lastEaten || 0} <span class="dim">of ${game.goodDemand(pid, 'food') - (need.food || 0)} wanted</span>` : bk ? `−${pl.lastLux?.[k] || 0} <span class="dim">of ${game.goodDemand(pid, k) - (need[k] || 0) - game.inputDemand(pid, k)} wanted</span>` : !game.jobsOn() && LUXURIES.includes(k) ? `−${pl.lastLux?.[k] || 0} <span class="dim">of ${game.cities.filter(c => c.owner === pid && c.level >= 4).length} wanted</span>` : '—'}</td><td>${lost[k] ? `<span style="color:#ff9a60">${lost[k]} lost</span>` : '—'}</td><td class="dim">${srcCities.join(', ') || G.from}</td><td class="dim">${users.join(', ')}</td></tr>`;
   }
   const flows = {};
   for (const r of game.routesOf(pid)) {
@@ -1260,10 +1284,12 @@ function showGoods() {
 // Edge width shows last turn's flow; red outlines mark shortages.
 function chainModel(pid) {
   const pl = game.players[pid];
-  const produced = new Set(Object.keys(RECIPES));
-  const raw = GOOD_KEYS.filter(k => !produced.has(k));
-  const shops = Object.entries(RECIPES).map(([prod, R]) => ({ id: 'w:' + prod, prod, R }));
-  const prods = Object.keys(RECIPES);
+  const recipes = Object.entries(RECIPES).filter(([, R]) => !R.jobs || game.jobsOn());
+  const goods = GOOD_KEYS.filter(k => game.jobsOn() || !RECIPES[k]?.jobs);
+  const produced = new Set(recipes.map(([p]) => p));
+  const raw = goods.filter(k => !produced.has(k));
+  const shops = recipes.map(([prod, R]) => ({ id: 'w:' + prod, prod, R }));
+  const prods = recipes.map(([p]) => p);
   // consumers, grouped by the good (or group) they need
   const cons = [], edges = [];
   const sn = game.supplyNeed(pid);
@@ -1285,10 +1311,19 @@ function chainModel(pid) {
   const hungry = game.cities.filter(c => c.owner === pid && c.hunger > 0.3).length;
   cons.push({ id: 'c:food', title: 'Cities: food', sub: `eat ${pl.lastEaten || 0} of ${fd} wanted${hungry ? ` — ${hungry} hungry` : ''}`, short: hungry > 0 });
   edges.push({ from: 'g:food', to: 'c:food', flow: pl.lastEaten || 0, color: STRATEGIC.food.color });
-  const big = game.cities.filter(c => c.owner === pid && c.level >= 4).length;
-  const served = game.cities.filter(c => c.owner === pid && c.lux?.length).length;
-  cons.push({ id: 'c:lux', title: 'Cities: luxuries', sub: `${served} of ${big} large cities served` });
-  for (const k of LUXURIES) edges.push({ from: 'g:' + k, to: 'c:lux', flow: pl.lastLux?.[k] || 0, color: STRATEGIC[k].color });
+  if (game.jobsOn()) {
+    for (const [t, title] of [['comfort', 'Cities: comforts'], ['luxury', 'Cities: luxuries']]) {
+      const cs = game.cities.filter(c => c.owner === pid && c.basket?.[t] != null);
+      const avg = cs.length ? cs.reduce((a, c) => a + c.basket[t], 0) / cs.length : 1;
+      cons.push({ id: 'c:' + t, title, sub: cs.length ? `${Math.round(avg * 100)}% of wants met in ${cs.length} cities` : 'no city wants them yet', short: cs.length && avg < 1 });
+      for (const b of BASKET.filter(b => b.tier === t)) edges.push({ from: 'g:' + b.good, to: 'c:' + t, flow: pl.lastLux?.[b.good] || 0, color: STRATEGIC[b.good].color });
+    }
+  } else {
+    const big = game.cities.filter(c => c.owner === pid && c.level >= 4).length;
+    const served = game.cities.filter(c => c.owner === pid && c.lux?.length).length;
+    cons.push({ id: 'c:lux', title: 'Cities: luxuries', sub: `${served} of ${big} large cities served` });
+    for (const k of LUXURIES) edges.push({ from: 'g:' + k, to: 'c:lux', flow: pl.lastLux?.[k] || 0, color: STRATEGIC[k].color });
+  }
   for (const sp of shops) {
     for (const k of Object.keys(sp.R.inputs)) edges.push({ from: 'g:' + k, to: sp.id, flow: pl.lastUsed?.[k] || 0, color: STRATEGIC[k].color });
     edges.push({ from: sp.id, to: 'g:' + sp.prod, flow: pl.lastMade?.[sp.prod] || 0, color: STRATEGIC[sp.prod].color });
@@ -1552,7 +1587,7 @@ function showHelp() {
   <h3>Economy</h3>
   <ul><li>Gold comes from cities every turn. Spend it on units, techs, buildings and tile improvements.</li>
   <li>Click a tile inside your borders to build an improvement (farm, mine, lumber camp…). Classic economy: improvements add pop; when pop fills the bar, the city levels up and earns more. Level 4 cities expand their borders.</li>
-  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works an improved tile, staffs a workshop, Shrine or Market, or labors. An improvement yields only while someone works it. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile.</li>
+  <li>Citizens &amp; jobs economy: a city's level is its number of citizens. Each citizen works an improved tile, staffs a workshop, Shrine or Market, or labors. An improvement yields only while someone works it. Cities grow from surplus food (the city tile gives 3, each citizen eats 1, big cities eat more) and starve if short. A governor assigns jobs every turn; set a city's focus or pin citizens from the city panel or a tile. Cities also consume goods as they grow: <b>comforts</b> (tools from level 3, cloth from level 4) and <b>luxuries</b> (spice and fine goods from level 6), about 1 a turn per 8 to 12 citizens each. A Toolmaker makes tools from timber + stone; Artisans make fine goods from cloth + copper. Unmet comforts add up to 2 unrest, fully met ones take 1 away, and luxuries take away up to 2. Trade routes carry up to 6 goods each way, and you can hold 1 route per 3 cities.</li>
   <li>Train <b>Settlers</b> to found new cities — choose the land wisely. Settlers get pricier with every city.</li>
   <li>Your unit cap is the sum of (city level + 1). Each city feeds 2 units for free; every extra unit costs 1 gold of upkeep per turn.</li></ul>
   <h3>Labor</h3>

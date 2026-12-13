@@ -9,15 +9,18 @@
 import { TERRAIN, STRATEGIC, GOOD_KEYS, INPUT_GOODS } from './data.js';
 
 export const ROUTE_CAP = 3;
+export const ROUTE_CAP_JOBS = 6;
 // bronze trades at a markup over its inputs (copper 3 + tin 4)
-export const PRICE = { food: 1, copper: 3, tin: 4, bronze: 10, ironore: 2, iron: 6, horses: 4, timber: 2, stone: 2, wool: 2, cloth: 5, spice: 6 };
+export const PRICE = { food: 1, copper: 3, tin: 4, bronze: 10, ironore: 2, iron: 6, horses: 4, timber: 2, stone: 2, wool: 2, cloth: 5, spice: 6, tools: 5, finery: 14 };
 export const TOLL = 1;
 export const MAX_ROUTE_LEN = 40;
 
 export const tradeMethods = {
   routesOf(pid) { return (this.routes || []).filter(r => r.a === pid || r.b === pid); },
   routeBetween(a, b) { return (this.routes || []).find(r => (r.a === a && r.b === b) || (r.a === b && r.b === a)) || null; },
-  routeLimit(pid) { return 1 + Math.floor(this.cities.filter(c => c.owner === pid).length / 4) + (this.hasGrand?.(pid, 'royalroad') ? 1 : 0); },
+  // jobs economy: routes carry more and a realm can hold more of them, since cities consume goods
+  routeCap() { return this.jobsOn?.() ? ROUTE_CAP_JOBS : ROUTE_CAP; },
+  routeLimit(pid) { return 1 + Math.floor(this.cities.filter(c => c.owner === pid).length / (this.jobsOn?.() ? 3 : 4)) + (this.hasGrand?.(pid, 'royalroad') ? 1 : 0); },
   transitClosed(c, p) { return !!this.players[c]?.closedTransit?.[p]; },
   setTransit(c, p, closed) {
     const pl = this.players[c];
@@ -31,7 +34,7 @@ export const tradeMethods = {
   reserve(pid, k) {
     if (INPUT_GOODS.has(k)) return 2 * this.inputDemand(pid, k);
     const d = this.goodDemand(pid, k);
-    if (STRATEGIC[k].kind === 'sustenance' || STRATEGIC[k].kind === 'luxury') return 2 + 2 * d; // eaten every turn: a thinner buffer
+    if (STRATEGIC[k].kind === 'sustenance' || STRATEGIC[k].kind === 'luxury' || STRATEGIC[k].kind === 'comfort') return 2 + 2 * d; // eaten every turn: a thinner buffer
     return 4 + 3 * d;
   },
   surplus(pid, k) { return Math.max(0, this.stock(pid)[k] - this.reserve(pid, k)); },
@@ -89,7 +92,7 @@ export const tradeMethods = {
     if (!this.hasMet(a, b)) return { ok: false, why: 'Not met' };
     if (this.atWar(a, b)) return { ok: false, why: 'At war' };
     if (this.routeBetween(a, b)) return { ok: false, why: 'Route already open' };
-    if (this.routesOf(a).length >= this.routeLimit(a)) return { ok: false, why: `Route limit ${this.routeLimit(a)} (1 + 1 per 4 cities)` };
+    if (this.routesOf(a).length >= this.routeLimit(a)) return { ok: false, why: `Route limit ${this.routeLimit(a)} (1 + 1 per ${this.jobsOn?.() ? 3 : 4} cities)` };
     if (this.routesOf(b).length >= this.routeLimit(b)) return { ok: false, why: 'They have no room for more routes' };
     const p = this.routePath(a, b);
     if (!p) return { ok: false, why: 'No safe path between your connected cities' };
@@ -145,7 +148,7 @@ export const tradeMethods = {
         this.players[pid].gold = Math.max(0, this.players[pid].gold - up); r.last.gold[pid] -= up;
       }
       for (const [from, to, rec] of [[r.a, r.b, r.last.ab], [r.b, r.a, r.last.ba]]) {
-        let cap = ROUTE_CAP;
+        let cap = this.routeCap();
         const goods = GOOD_KEYS.slice().sort((x, y) => this.deficit(to, y) - this.deficit(to, x));
         for (const k of goods) {
           if (cap <= 0) break;

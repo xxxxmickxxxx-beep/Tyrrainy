@@ -13,6 +13,8 @@ export const SLOTS = {
   bronzeworks: { n: 2, job: 'Smith', makes: 'bronze' },
   bloomery: { n: 2, job: 'Smith', makes: 'iron' },
   weaver: { n: 2, job: 'Weaver', makes: 'cloth' },
+  toolmaker: { n: 2, job: 'Toolmaker', makes: 'tools' },
+  artisans: { n: 2, job: 'Artisan', makes: 'finery' },
   temple: { n: 1, job: 'Scholar', knowledge: 2 },
   market: { n: 1, job: 'Clerk', gold: 2 },
 };
@@ -78,6 +80,13 @@ export const jobsMethods = {
     else if (st[k] < 4) v = 1.3;
     else if (st[k] < cap / 2) v = 1.05;
     else v = 0.7;
+    // an input to a workshop the realm has, whose product it is short of, is worth that product
+    for (const [prod, R] of Object.entries(RECIPES)) {
+      if (!R.inputs[k] || v >= 1.4) continue;
+      if (!this.cities.some(c => c.owner === pid && c.buildings.includes(R.building))) continue;
+      const pm = (pl.lastMade?.[prod] || 0);
+      if (this.goodDemand(pid, prod) > pm && this.stock(pid)[prod] < 6 && st[k] < cap / 2) v = 1.4;
+    }
     vv[k] = v;
     return v;
   },
@@ -85,6 +94,21 @@ export const jobsMethods = {
   inputsFor(pid, prod) {
     const st = this.stock(pid), pl = this.players[pid];
     return Object.keys(RECIPES[prod].inputs).every(k => st[k] + (pl.lastProd?.[k] || 0) >= 1);
+  },
+  // Inputs a city's workshops can count on this turn: stock plus last turn's output, less what
+  // the realm's other workshops are staffed to use. Keeps the governor from filling workshops
+  // that another city's workshop will starve.
+  inputBudget(pid, city) {
+    const st = this.stock(pid), pl = this.players[pid], b = {};
+    for (const R of Object.values(RECIPES)) for (const k of Object.keys(R.inputs)) b[k] ??= st[k] + (pl.lastProd?.[k] || 0) + (pl.lastMade?.[k] || 0);
+    for (const c of this.cities) {
+      if (c.owner !== pid || c === city || !c.jobs) continue;
+      for (const [bd, n] of Object.entries(c.jobs.staff)) {
+        const R = SLOTS[bd]?.makes && RECIPES[SLOTS[bd].makes];
+        if (R) for (const [k, q] of Object.entries(R.inputs)) b[k] -= n * q;
+      }
+    }
+    return b;
   },
 
   // ---- the governor
@@ -108,6 +132,10 @@ export const jobsMethods = {
     const fill = (c.labor || 0) / this.capEstimate(c);
     const laborWorth = F.wLabor * (fill >= 0.9 ? 0.25 : fill >= 0.7 ? 0.6 : 1);
     const food = () => CENTER_FOOD + tiles.reduce((a, t) => a + this.tileFood(c, t), 0) - this.foodUse(c);
+    const budget = this.jobsOn() ? this.inputBudget(pid, c) : null;
+    const canFeed = R => !budget || Object.entries(R.inputs).every(([k, q]) => budget[k] >= q);
+    const feed = R => { if (budget) for (const [k, q] of Object.entries(R.inputs)) budget[k] -= q; };
+    for (const [b, m] of Object.entries(staff)) if (SLOTS[b].makes) for (let i = 0; i < m; i++) feed(RECIPES[SLOTS[b].makes]);
     while (used < n) {
       const s = food();
       let best = null, bestV = laborWorth; // a laborer is the default job
@@ -130,13 +158,14 @@ export const jobsMethods = {
         const S = SLOTS[b];
         if ((staff[b] || 0) >= S.n) continue;
         let v;
-        if (S.makes) v = this.inputsFor(pid, S.makes) ? this.goodValue(pid, S.makes) * F.wGoods * 1.1 : 0;
+        if (S.makes) v = this.inputsFor(pid, S.makes) && canFeed(RECIPES[S.makes]) ? this.goodValue(pid, S.makes) * F.wGoods * 1.1 : 0;
         else v = S.gold ? S.gold * 0.5 * F.wGold : S.knowledge * 0.5 * F.wKnow;
         if (s < 0) v *= 0.5;
         if (v > bestV) { bestV = v; best = { b }; }
       }
       if (!best) break;
-      if (best.t != null) add(best.t); else staff[best.b] = (staff[best.b] || 0) + 1;
+      if (best.t != null) add(best.t);
+      else { staff[best.b] = (staff[best.b] || 0) + 1; if (SLOTS[best.b].makes) feed(RECIPES[SLOTS[best.b].makes]); }
       used++;
     }
     c.jobs = { key: this.jobsKey(c), tiles, staff };

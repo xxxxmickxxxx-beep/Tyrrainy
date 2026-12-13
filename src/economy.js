@@ -1,6 +1,6 @@
 // Strategic goods: production at deposits, a capped national stockpile, connectivity to the
 // capital, and hard requirements for advanced units and buildings. Mixed into Game.prototype.
-import { TERRAIN, STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, UNITS, RECIPES, INPUT_GOODS, LUXURIES, GROUPS, GOOD_TECH, goodName, impYield } from './data.js';
+import { TERRAIN, STRATEGIC, GOOD_KEYS, GOOD_DOUBLER, UNITS, RECIPES, INPUT_GOODS, LUXURIES, GROUPS, GOOD_TECH, goodName, impYield, BASKET, basketWant } from './data.js';
 
 export const CITY_GOOD_CAP = 2; // per good per city, before its specialty building doubles it
 export const SUPPLY_PER = 4; // each 4 units needing a good consume 1 of it per turn
@@ -131,7 +131,7 @@ export const economyMethods = {
       if (pl.unsupplied[k] && !was[k]) this.addLog(`${pl.name} has run out of ${STRATEGIC[k].name.toLowerCase()}: units that need it are unsupplied.`, pid);
     }
     const eaten = this.jobsOn?.() ? this.feedAndGrow(pid) : this.feedCities(pid);
-    const lux = this.supplyLuxuries(pid);
+    const lux = this.jobsOn?.() ? this.supplyBaskets(pid) : this.supplyLuxuries(pid);
     let lost = 0;
     for (const k of GOOD_KEYS) { if (st[k] > cap) lost += st[k] - cap; st[k] = Math.min(cap, st[k]); }
     pl.lastOverflow = lost;
@@ -183,13 +183,61 @@ export const economyMethods = {
     }
     return used;
   },
+  // ---- baskets (jobs economy): each connected city wants goods by its size (BASKET). Each
+  // good is shared out in proportion to what cities want; c.basket records the fill of each
+  // tier (0..1, or null if the city wants nothing of that tier yet).
+  basketOf(c) {
+    const want = {};
+    for (const b of BASKET) { const n = basketWant(c.level, b); if (n) want[b.good] = n; }
+    return want;
+  },
+  // the goods of a tier a city lacks (comfort) or gets (luxury), for the unrest breakdown
+  basketText(c, tier) {
+    const B = c.basket; if (!B) return '';
+    const ks = BASKET.filter(b => b.tier === tier && B.want[b.good]).filter(b => tier === 'comfort' ? (B.got[b.good] || 0) < B.want[b.good] - 1e-9 : (B.got[b.good] || 0) > 0);
+    return ks.map(b => STRATEGIC[b.good].name.toLowerCase()).join(', ');
+  },
+  supplyBaskets(pid) {
+    const st = this.stock(pid), pl = this.players[pid];
+    const conn = this.connectedCities(pid);
+    const mine = this.cities.filter(c => c.owner === pid);
+    const total = {}, used = {}, ratio = {};
+    pl.basketCarry = pl.basketCarry || {};
+    for (const c of mine) if (conn.has(c.id)) for (const [k, n] of Object.entries(this.basketOf(c))) total[k] = (total[k] || 0) + n;
+    for (const [k, w] of Object.entries(total)) {
+      // wants are fractional: the remainder carries to next turn while the realm keeps up
+      const due = w + (pl.basketCarry[k] || 0), whole = Math.floor(due + 1e-9);
+      if (st[k] >= whole) { st[k] -= whole; pl.basketCarry[k] = due - whole; ratio[k] = 1; if (whole) used[k] = whole; }
+      else { const n = st[k]; st[k] = 0; pl.basketCarry[k] = 0; ratio[k] = n / due; if (n) used[k] = n; }
+    }
+    for (const k of Object.keys(pl.basketCarry)) if (!total[k]) delete pl.basketCarry[k];
+    for (const c of mine) {
+      const want = this.basketOf(c), got = {};
+      const fill = { comfort: [0, 0], luxury: [0, 0] };
+      for (const b of BASKET) {
+        const w = want[b.good] || 0;
+        if (!w) continue;
+        const g = conn.has(c.id) ? w * ratio[b.good] : 0;
+        got[b.good] = g;
+        fill[b.tier][0] += g; fill[b.tier][1] += w;
+      }
+      c.lux = [];
+      c.basket = {
+        want, got,
+        comfort: fill.comfort[1] ? fill.comfort[0] / fill.comfort[1] : null,
+        luxury: fill.luxury[1] ? fill.luxury[0] / fill.luxury[1] : null,
+      };
+    }
+    return used;
+  },
   // Everything a tribe uses of a good per turn: army supply, food, luxuries, workshop inputs.
   goodDemand(pid, k) {
     const sn = this.supplyNeed(pid);
     let d = sn[k] || 0;
     for (const [gk, members] of Object.entries(GROUPS)) if (members.includes(k) && this.preferredMember(pid, gk) === k) d += sn[gk] || 0;
     if (k === 'food') for (const c of this.cities) if (c.owner === pid) d += this.foodDemand(c);
-    if (LUXURIES.includes(k)) d += this.cities.filter(c => c.owner === pid && c.level >= 4).length;
+    if (this.jobsOn?.()) { if (BASKET.some(b => b.good === k)) { let w = 0; for (const c of this.cities) if (c.owner === pid) w += this.basketOf(c)[k] || 0; d += Math.ceil(w - 1e-9); } }
+    else if (LUXURIES.includes(k)) d += this.cities.filter(c => c.owner === pid && c.level >= 4).length;
     d += this.inputDemand(pid, k);
     return d;
   },
@@ -212,8 +260,9 @@ export const economyMethods = {
       for (const [k, q] of Object.entries(R.inputs)) n = Math.min(n, Math.floor(st[k] / q));
       if (n <= 0) continue;
       for (const [k, q] of Object.entries(R.inputs)) { st[k] -= n * q; used[k] = (used[k] || 0) + n * q; }
-      st[prod] += n;
-      made[prod] = n;
+      const out = this.jobsOn?.() ? n * (R.jobsOut || 1) : n;
+      st[prod] += out;
+      made[prod] = out;
     }
     this.players[pid].lastUsed = used;
     return made;

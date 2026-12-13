@@ -182,6 +182,9 @@ export const BUILDINGS = {
   caravanserai: { name: 'Caravanserai', cost: 7, special: 'desert', desc: '+2 gold, +1 pop; doubles the city\'s spice.', gold: 2, pop: 1 },
   stables:      { name: 'Stables', cost: 6, special: 'steppe', desc: 'Mounted units cost -1, +1 pop; doubles the city\'s horses.', pop: 1, needs: { timber: 1 } },
   peatworks:    { name: 'Peat Works', cost: 6, special: 'marsh', desc: '+1 gold per marsh tile in territory (max 3).' },
+  // jobs economy only: workshops for the goods cities consume (see BASKET)
+  toolmaker:    { name: 'Toolmaker', cost: 6, tech: 'mining', jobsOnly: true, needs: { timber: 1 }, desc: 'Each of its 2 workers turns 1 timber + 1 stone into 2 tools a turn.' },
+  artisans:     { name: 'Artisans', cost: 9, tech: 'bronze', jobsOnly: true, needs: { stone: 1 }, desc: 'Each of its 2 workers turns 1 cloth + 1 copper into 1 fine goods a turn.' },
   deepmine:     { name: 'Deep Mine', cost: 8, special: 'mountain', desc: '+3 gold per turn; doubles the city\'s copper, tin and iron ore.', gold: 3, needs: { timber: 1 } },
 };
 
@@ -203,6 +206,9 @@ export const STRATEGIC = {
   wool:   { name: 'Wool',   short: 'Wo', color: '#efe6cf', kind: 'luxury', from: 'a Pasture on sheep (hills, steppe)' },
   cloth:  { name: 'Cloth',  short: 'Cl', color: '#8a6ad0', kind: 'luxury', from: 'a Weaver weaving wool' },
   spice:  { name: 'Spice',  short: 'Sp', color: '#d0405a', kind: 'luxury', from: 'a Plantation on rare spice deposits (desert, forest)' },
+  // jobs economy only: made in workshops, consumed by cities
+  tools:  { name: 'Tools',  short: 'To', color: '#7a8a9a', kind: 'comfort', from: 'a Toolmaker working timber + stone' },
+  finery: { name: 'Fine goods', short: 'Fg', color: '#e0a0d0', kind: 'luxury', from: 'Artisans working cloth + copper' },
 };
 export const LUXURIES = ['cloth', 'spice'];
 export const GOOD_KEYS = Object.keys(STRATEGIC);
@@ -210,10 +216,24 @@ export const GOOD_KEYS = Object.keys(STRATEGIC);
 // Add entries here to extend production chains.
 export const RECIPES = {
   bronze: { inputs: { copper: 1, tin: 1 }, building: 'bronzeworks', rate: 2 },
-  cloth:  { inputs: { wool: 1 }, building: 'weaver', rate: 2 },
+  cloth:  { inputs: { wool: 1 }, building: 'weaver', rate: 2, jobsOut: 2 },
   iron:   { inputs: { ironore: 1, timber: 1 }, building: 'bloomery', rate: 2 },
+  tools:  { inputs: { timber: 1, stone: 1 }, building: 'toolmaker', rate: 2, jobs: true, jobsOut: 2 },
+  finery: { inputs: { cloth: 1, copper: 1 }, building: 'artisans', rate: 2, jobs: true },
 };
-export const INPUT_GOODS = new Set(Object.values(RECIPES).flatMap(r => Object.keys(r.inputs)));
+// Raw inputs: goods only worth keeping to feed a workshop. Goods used for themselves (cloth,
+// stone) are not, even where a jobs-economy workshop also takes them.
+export const INPUT_GOODS = new Set(Object.values(RECIPES).filter(r => !r.jobs).flatMap(r => Object.keys(r.inputs)));
+// What a city consumes each turn under the jobs economy (one class for now): once a city
+// reaches `from`, each citizen uses `per` of the good a turn. Comforts unmet press on a city;
+// luxuries met calm it. Food, the need, is handled by growth.
+export const BASKET = [
+  { good: 'tools', tier: 'comfort', from: 3, per: 1 / 8 },
+  { good: 'cloth', tier: 'comfort', from: 4, per: 1 / 10 },
+  { good: 'spice', tier: 'luxury', from: 6, per: 1 / 12 },
+  { good: 'finery', tier: 'luxury', from: 6, per: 1 / 12 },
+];
+export function basketWant(level, b) { return level >= b.from ? level * b.per : 0; }
 // improvement -> good it yields: fixed, or chosen by the tile's resource
 export const IMP_YIELD = {
   mine: { byRes: { copper: 'copper', tin: 'tin', iron: 'ironore' } }, bogpit: { good: 'ironore', res: 'iron' }, pasture: { byRes: { horses: 'horses', sheep: 'wool' } },
