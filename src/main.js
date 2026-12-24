@@ -308,7 +308,7 @@ function runAITurns() {
 function endTurn() {
   if (busy || !game || game.winner) return;
   if (!game.players[game.current].human) return;
-  sel = null; R.highlights.clear(); R.selected = null;
+  sel = null; R.highlights.clear(); R.selected = null; R.selKind = null;
   game.endTurn();
   beginTurnUI();
 }
@@ -355,6 +355,7 @@ function initInput() {
   };
   cv.addEventListener('pointerup', up);
   cv.addEventListener('pointercancel', up);
+  cv.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse' && R.hover != null) { R.hover = null; R.hoverLabel = null; R.dirty = true; } });
   cv.addEventListener('contextmenu', (e) => e.preventDefault());
   cv.addEventListener('wheel', (e) => { e.preventDefault(); R.zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.12 : 1 / 1.12); }, { passive: false });
   window.addEventListener('resize', () => { R.resize(); });
@@ -437,7 +438,7 @@ function setMapMode(m) {
 function myTurn() { return game && !busy && !game.winner && game.players[game.current].human && game.current === R.viewer; }
 function selUnit() { return sel?.kind === 'unit' ? game.unitById(sel.id) : null; }
 
-function deselect() { sel = null; R.selected = null; R.highlights.clear(); R.gotoMarks = null; R.hoverLabel = null; refreshPanel(); R.dirty = true; }
+function deselect() { sel = null; R.selected = null; R.selKind = null; R.highlights.clear(); R.gotoMarks = null; R.hoverLabel = null; refreshPanel(); R.dirty = true; }
 
 function onTileClick(i) {
   if (i == null || !game) return;
@@ -485,13 +486,20 @@ function onTileClick(i) {
   const unit = game.unitAt(i);
   const city = game.cityAt(i);
   const unitVisible = unit && (watchMode || (game.visibleTo(pid, i) && !game.isHiddenFrom(unit, pid)));
+  // a city's own garrison rides on the city plate, so the city comes first, then the garrison
+  const garrisoned = city && unitVisible && unit.owner === city.owner;
+  if (sel && sel.idx === i && garrisoned) {
+    if (sel.kind === 'city') return select({ kind: 'unit', id: unit.id, idx: i });
+    if (sel.kind === 'unit') return select({ kind: 'tile', idx: i });
+    return select({ kind: 'city', id: city.id, idx: i });
+  }
   if (sel && sel.idx === i) {
     if (sel.kind === 'unit' && city) return select({ kind: 'city', id: city.id, idx: i });
     if (sel.kind === 'unit' || sel.kind === 'city') return select({ kind: 'tile', idx: i });
     if (sel.kind === 'tile' && unitVisible) return select({ kind: 'unit', id: unit.id, idx: i });
     if (sel.kind === 'tile' && city) return select({ kind: 'city', id: city.id, idx: i });
   }
-  if (unitVisible) return select({ kind: 'unit', id: unit.id, idx: i });
+  if (unitVisible && !garrisoned) return select({ kind: 'unit', id: unit.id, idx: i });
   if (city) return select({ kind: 'city', id: city.id, idx: i });
   select({ kind: 'tile', idx: i });
 }
@@ -509,6 +517,7 @@ function afterAction(u, res) {
 function select(s) {
   sel = s;
   R.selected = s.idx;
+  R.selKind = s.kind;
   R.highlights.clear();
   if (s.kind === 'unit') {
     const u = game.unitById(s.id);
@@ -585,8 +594,10 @@ function updateTopbar() {
   $('ucount').textContent = `${game.unitCount(pl.id)}/${game.unitCap(pl.id)}`;
   const mine = myTurn();
   $('btnEnd').disabled = !mine;
-  $('btnEnd').textContent = busy ? 'Other tribes moving…' : game.winner ? 'Game over' : 'End Turn';
+  const waiting = mine ? game.units.filter(u => u.owner === R.viewer && u.mvLeft > 0 && !u.acted && u.goto == null).length : 0;
   const idle = mine && game.units.some(u => u.owner === R.viewer && (u.mvLeft > 0 && !u.acted));
+  $('btnEnd').innerHTML = busy ? 'Other tribes moving…' : game.winner ? 'Game over'
+    : `End Turn${waiting ? `<small>${waiting} unit${waiting > 1 ? 's' : ''} waiting · Space for next</small>` : '<small>all orders given</small>'}`;
   $('btnEnd').classList.toggle('ready', mine && !idle);
 }
 

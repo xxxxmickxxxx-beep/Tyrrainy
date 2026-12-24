@@ -6400,17 +6400,77 @@ function spend(g, pid, prof) {
 
 // ---- src/render.js ----
 // Canvas renderer: terrain, rivers, borders, cities, units, fog, overlays.
+// Look: "Atlas" — a hand-inked chronicle map. Parchment ground, ink coastlines and glyphs,
+// watercolour realm washes, serif names. Readability rules underneath it: city garrisons ride on
+// the city plate instead of standing as separate tokens, far zoom drops glyphs and shrinks units
+// to dots, city names draw above units, and yields show as small pips.
 
 
 
 
-function shade(hex, f) {
-  const n = parseInt(hex.slice(1), 16);
-  let r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
-  r = Math.min(255, Math.max(0, Math.round(r * f)));
-  g = Math.min(255, Math.max(0, Math.round(g * f)));
-  b = Math.min(255, Math.max(0, Math.round(b * f)));
-  return `rgb(${r},${g},${b})`;
+// ---- palette ----
+const INK = '#3d2e1f';
+const SEAL = '#8a1f12';
+const PAPER = '#efe4c8';
+const VELLUM = '#cdbd94'; // unexplored land
+const SERIF = '"Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif';
+const ATLAS = { ocean: '#9db4b6', shallows: '#b7c9c1', plains: '#d3c994', steppe: '#ddd09c', desert: '#e8d9aa', forest: '#a9b283', marsh: '#b1b496', hills: '#cdb784', mountain: '#bcae94' };
+const NEAR = 18; // tile size at and above which glyphs, houses and full unit tokens draw
+
+function parse(c) {
+  if (c[0] === '#') { const n = parseInt(c.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  const m = c.match(/\d+(\.\d+)?/g); return m ? m.slice(0, 3).map(Number) : [128, 128, 128];
+}
+const rgbStr = (a) => `rgb(${a.map(v => Math.max(0, Math.min(255, Math.round(v)))).join(',')})`;
+function shade(c, f) { return rgbStr(parse(c).map(v => v * f)); }
+function mix(a, b, t) { const x = parse(a), y = parse(b); return rgbStr(x.map((v, k) => v + (y[k] - v) * t)); }
+function rgba(c, al) { const [r, g, b] = parse(c); return `rgba(${r},${g},${b},${al})`; }
+// A tribe's colour as it reads on parchment: a near-white banner shows in its second colour.
+function mapCol(p) { const [r, g, b] = parse(p.color); return 0.299 * r + 0.587 * g + 0.114 * b > 205 && p.color2 ? p.color2 : p.color; }
+function light(c) { const [r, g, b] = parse(c); return 0.299 * r + 0.587 * g + 0.114 * b > 165; }
+
+// What a unit is, for its icon.
+function unitClass(type) {
+  const U = UNITS[type], tr = U.traits || [];
+  if (tr.includes('settler')) return 'settle';
+  if (tr.includes('naval')) return 'ship';
+  if (tr.includes('mounted')) return U.rng > 1 ? 'horsebow' : 'horse';
+  if (U.rng >= 3) return 'siege';
+  if (U.rng === 2) return 'bow';
+  if (U.def > U.atk) return 'shield';
+  return 'sword';
+}
+// Unit icons drawn in a square of half-size s centred on (x, y).
+function icon(ctx, kind, x, y, s, col, lw) {
+  ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const path = (pts, close, fill) => {
+    ctx.beginPath();
+    pts.forEach(([a, b], k) => (k ? ctx.lineTo(x + a * s, y + b * s) : ctx.moveTo(x + a * s, y + b * s)));
+    if (close) ctx.closePath();
+    if (fill) ctx.fill(); else ctx.stroke();
+  };
+  switch (kind) {
+    case 'sword': path([[-0.55, 0.55], [0.55, -0.55]]); path([[-0.25, 0.05], [0.05, 0.35]]); path([[0.55, -0.55], [0.3, -0.5], [0.5, -0.3]], true, true); break;
+    case 'shield': path([[-0.5, -0.55], [0.5, -0.55], [0.5, 0], [0, 0.6], [-0.5, 0]], true, true); break;
+    case 'bow': ctx.beginPath(); ctx.arc(x - s * 0.55, y, s * 0.75, -0.95, 0.95); ctx.stroke(); path([[-0.12, -0.6], [-0.12, 0.6]]); path([[-0.6, 0], [0.6, 0]]); path([[0.6, 0], [0.38, -0.15], [0.38, 0.15]], true, true); break;
+    case 'horse': path([[-0.45, 0.6], [-0.4, -0.05], [-0.05, -0.55], [0.35, -0.5], [0.6, -0.2], [0.45, -0.05], [0.15, -0.15], [0.05, 0.6]], true, true); break;
+    case 'horsebow': path([[-0.55, 0.6], [-0.5, 0], [-0.2, -0.45], [0.15, -0.4], [0.3, -0.15], [-0.05, -0.1], [-0.1, 0.6]], true, true); ctx.beginPath(); ctx.arc(x + s * 0.05, y + s * 0.1, s * 0.55, -1.0, 1.0); ctx.stroke(); break;
+    case 'siege': ctx.beginPath(); ctx.arc(x - s * 0.3, y + s * 0.38, s * 0.2, 0, Math.PI * 2); ctx.stroke(); ctx.beginPath(); ctx.arc(x + s * 0.3, y + s * 0.38, s * 0.2, 0, Math.PI * 2); ctx.stroke(); path([[-0.55, 0.15], [0.55, 0.15]]); path([[-0.2, 0.15], [0.45, -0.55]]); break;
+    case 'ship': path([[-0.6, 0.15], [0.6, 0.15], [0.35, 0.5], [-0.35, 0.5]], true, true); path([[0, 0.1], [0, -0.6]]); path([[0.05, -0.55], [0.5, 0.0], [0.05, 0.0]], true, true); break;
+    case 'settle': path([[-0.6, 0.5], [0, -0.55], [0.6, 0.5]], true, true); break;
+  }
+}
+function star(ctx, x, y, r) {
+  ctx.beginPath();
+  for (let k = 0; k < 5; k++) {
+    const a = -Math.PI / 2 + k * Math.PI * 0.4, a2 = a + Math.PI * 0.2;
+    ctx.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r); ctx.lineTo(x + Math.cos(a2) * r * 0.45, y + Math.sin(a2) * r * 0.45);
+  }
+  ctx.closePath();
+}
+function rrect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h);
 }
 
 class Renderer {
@@ -6423,7 +6483,9 @@ class Renderer {
     this.viewer = 0;
     this.highlights = new Map(); // idx -> 'move'|'attack'|'settle'
     this.selected = null;
+    this.selKind = null; // 'unit' | 'city' | 'tile', set by the UI: a selected garrison draws as a full token
     this.hover = null;
+    this.hoverCard = true; // tile/unit/city card under the pointer when no action preview shows
     this.anims = [];
     this.dirty = true;
     this.revealAll = false;
@@ -6499,7 +6561,7 @@ class Renderer {
   draw() {
     const g = this.game, ctx = this.ctx, S = this.size;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.fillStyle = '#0b1622';
+    ctx.fillStyle = VELLUM;
     ctx.fillRect(0, 0, this.vw, this.vh);
     // a wrapping world is drawn once per copy that shows on screen
     const P = this.worldSize()[0];
@@ -6517,6 +6579,7 @@ class Renderer {
     const pl = g.players[this.viewer];
     const explored = this.revealAll ? null : pl.explored;
     const vis = this.revealAll ? null : (pl._vis || g.vision(this.viewer));
+    const near = S >= NEAR;
 
     // visible tile range
     const r0 = Math.max(0, Math.floor((this.camY - S) / (S * 1.5)));
@@ -6525,38 +6588,51 @@ class Renderer {
     const c1 = Math.min(g.W - 1, Math.ceil((camX + this.vw) / (S * SQRT3)) + 1);
     const list = [];
     for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) list.push(r * g.W + c);
+    const seen = (i) => !explored || explored[i];
+    const water = (i) => TERRAIN[g.tiles[i].t].water;
 
     const terrainMode = this.mapMode === 'terrain' || this.mapMode === 'trade';
-    // pass 1: terrain (or map-mode fills)
+    // pass 1: terrain (or map-mode fills), with a faint paper mottle
     for (const i of list) {
-      if (explored && !explored[i]) continue;
+      if (!seen(i)) continue;
       const [x, y] = this.tileCenter(i);
       const tl = g.tiles[i];
-      const T = TERRAIN[tl.t];
-      const elevTint = 0.92 + ((g.elev[i] * 997) % 1) * 0.12;
+      const mottle = 0.97 + (((i * 2654435761) >>> 0) % 1000) / 1000 * 0.06;
       this.hexPath(x, y, S + 0.6);
       if (terrainMode) {
-        ctx.fillStyle = shade(T.color, elevTint);
+        ctx.fillStyle = shade(ATLAS[tl.t] || mix(TERRAIN[tl.t].color, PAPER, 0.6), mottle);
         ctx.fill();
-        this.drawTerrainGlyph(tl.t, x, y, S, i);
         continue;
       }
-      if (T.water) { ctx.fillStyle = T.deep ? '#10161d' : '#18212b'; ctx.fill(); continue; } // neutral seas never clash with tribe colours
+      if (water(i)) { ctx.fillStyle = shade(TERRAIN[tl.t].deep ? '#a3b6b5' : '#b4c4bd', mottle); ctx.fill(); continue; }
       const m = this.modeFill(i);
-      ctx.fillStyle = m.fill; ctx.fill();
+      ctx.fillStyle = shade(mix(m.fill, PAPER, 0.3), mottle); ctx.fill();
       if (m.hatch) { ctx.fillStyle = this.hatch(m.hatch, m.thin); ctx.fill(); }
+    }
+    // coastline: an ink edge where land meets water, with a faint ripple offshore
+    for (const i of list) {
+      if (!seen(i) || water(i)) continue;
+      const [x, y] = this.tileCenter(i);
+      const coast = (n) => n !== null && seen(n) && water(n);
+      if (terrainMode && near) { ctx.strokeStyle = rgba(INK, 0.22); ctx.lineWidth = 1; this.strokeEdges(x, y, S * 1.2, i, coast); }
+      ctx.strokeStyle = INK; ctx.lineWidth = Math.max(1, S * 0.055); this.strokeEdges(x, y, S, i, coast);
+    }
+    if (terrainMode && near) for (const i of list) {
+      if (!seen(i)) continue;
+      const [x, y] = this.tileCenter(i);
+      this.drawTerrainGlyph(g.tiles[i].t, x, y, S, i);
     }
     // rivers
     ctx.lineCap = 'round';
     for (const i of (terrainMode ? list : [])) {
-      if (explored && !explored[i]) continue;
+      if (!seen(i)) continue;
       const tl = g.tiles[i];
       if (!tl.river || tl.riverTo < 0) continue;
       const [x, y] = this.tileCenter(i);
       let [x2, y2] = this.tileCenter(tl.riverTo);
       x2 = this.near(x, x2);
-      ctx.strokeStyle = '#4aa6e0';
-      ctx.lineWidth = Math.max(2, S * 0.16);
+      ctx.strokeStyle = '#4f7f95';
+      ctx.lineWidth = Math.max(1.5, S * 0.09);
       ctx.beginPath(); ctx.moveTo(x, y);
       const mx = (x + x2) / 2 + ((i * 7) % 5 - 2) * S * 0.05, my = (y + y2) / 2;
       ctx.quadraticCurveTo(mx, my, x2, y2);
@@ -6564,57 +6640,57 @@ class Renderer {
     }
     // resources / improvements / ruins
     for (const i of (terrainMode ? list : [])) {
-      if (explored && !explored[i]) continue;
+      if (!seen(i)) continue;
       const tl = g.tiles[i];
       const [x, y] = this.tileCenter(i);
-      if (tl.res && tl.city < 0) {
+      if (tl.res && tl.city < 0 && S >= 12) {
         const R = RESOURCES[tl.res];
-        ctx.fillStyle = R.color;
-        ctx.strokeStyle = 'rgba(0,0,0,0.55)';
-        ctx.lineWidth = 1;
-        const rx = x + S * 0.38, ry = y + S * 0.3, rr = S * 0.13;
-        ctx.beginPath(); ctx.arc(rx, ry, rr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = R.color; ctx.strokeStyle = INK; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(x + S * 0.4, y - S * 0.3, Math.max(2.5, S * 0.11), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       }
-      if (tl.imp) this.drawImprovement(tl.imp, x, y, S);
+      if (tl.imp && near) this.drawImprovement(tl.imp, x, y, S);
       if (tl.damaged) {
-        ctx.strokeStyle = '#ff3a2a'; ctx.lineWidth = Math.max(1.5, S * 0.08);
-        ctx.beginPath(); ctx.moveTo(x - S * 0.25, y - S * 0.25); ctx.lineTo(x + S * 0.25, y + S * 0.25);
-        ctx.moveTo(x + S * 0.25, y - S * 0.25); ctx.lineTo(x - S * 0.25, y + S * 0.25); ctx.stroke();
+        ctx.strokeStyle = SEAL; ctx.lineWidth = Math.max(1.5, S * 0.07);
+        ctx.beginPath(); ctx.moveTo(x - S * 0.22, y - S * 0.22); ctx.lineTo(x + S * 0.22, y + S * 0.22);
+        ctx.moveTo(x + S * 0.22, y - S * 0.22); ctx.lineTo(x - S * 0.22, y + S * 0.22); ctx.stroke();
       }
       if (tl.ruin) {
-        ctx.fillStyle = '#6d5b4b'; ctx.strokeStyle = '#2a2018'; ctx.lineWidth = 1;
+        ctx.fillStyle = '#e3d6b4'; ctx.strokeStyle = INK; ctx.lineWidth = 1;
         for (let k = -1; k <= 1; k++) {
-          ctx.fillRect(x + k * S * 0.18 - S * 0.06, y - S * 0.15 - (k === 0 ? S * 0.1 : 0), S * 0.12, S * 0.32 + (k === 0 ? S * 0.1 : 0));
+          const h = S * (0.3 + (k === 0 ? 0.1 : 0));
+          ctx.beginPath(); ctx.rect(x + k * S * 0.18 - S * 0.06, y + S * 0.15 - h, S * 0.12, h); ctx.fill(); ctx.stroke();
         }
-        ctx.fillRect(x - S * 0.3, y + S * 0.15, S * 0.6, S * 0.07);
+        ctx.beginPath(); ctx.moveTo(x - S * 0.3, y + S * 0.18); ctx.lineTo(x + S * 0.3, y + S * 0.18); ctx.stroke();
       }
     }
-    // roads: lines between neighbouring road tiles (cities count as road)
+    // roads: dotted ink between neighbouring road tiles (cities count as road)
     if (terrainMode || this.mapMode === 'political') {
-      ctx.strokeStyle = this.mapMode === 'political' ? 'rgba(255,255,255,0.35)' : '#9a7448';
-      ctx.lineWidth = Math.max(1.5, S * 0.13); ctx.lineCap = 'round';
+      ctx.strokeStyle = rgba('#5a3a1e', this.mapMode === 'political' ? 0.5 : 0.75);
+      ctx.lineWidth = Math.max(1, S * 0.055); ctx.lineCap = 'round';
+      ctx.setLineDash([Math.max(2, S * 0.15), Math.max(2, S * 0.12)]);
       ctx.beginPath();
       for (const i of list) {
-        if (explored && !explored[i]) continue;
+        if (!seen(i)) continue;
         if (!g.isRoad(i)) continue;
         const [x, y] = this.tileCenter(i);
         for (const n of g.neighbors(i)) {
           // each segment once, and only where at least one end is a real road (not city to city)
           if (n < i || !g.isRoad(n) || !(g.tiles[i].road || g.tiles[n].road)) continue;
-          if (explored && !explored[n]) continue;
+          if (!seen(n)) continue;
           const [x2, y2] = this.tileCenter(n);
           ctx.moveTo(x, y); ctx.lineTo(this.near(x, x2), y2);
         }
       }
       ctx.stroke();
+      ctx.setLineDash([]);
     }
-    // borders. A bloc (an overlord and its subjects, at any depth) is outlined in the overlord's
-    // two-tone border; inside it, each subject's own colour marks its land.
-    const bw = Math.max(1.5, S * 0.08);
+    // realms. Each realm's land gets a light wash and a broad watercolour band inside its edge.
+    // A bloc (an overlord and its subjects, at any depth) is outlined by a dotted ink line with the
+    // overlord's colour just inside it; a subject's own band marks its share of the bloc.
     const top = (o) => (o < 0 ? -1 : g.topOverlord(o));
     const warEdges = [];
     for (const i of list) {
-      if (explored && !explored[i]) continue;
+      if (!seen(i)) continue;
       const tl = g.tiles[i];
       if (tl.owner < 0) continue;
       const [x, y] = this.tileCenter(i);
@@ -6622,38 +6698,28 @@ class Renderer {
       const nb = this.neighborDirs(i);
       const outside = (n) => n === null || top(g.tiles[n].owner) !== T;
       const otherOwner = (n) => n === null || g.tiles[n].owner !== tl.owner;
-      const lines = [[S - 0.5 - bw / 2, lord.color2 || '#111', bw, outside], [S - 0.5 - bw * 1.5, lord.color, bw, outside]];
-      if (T !== tl.owner) lines.push([S - 0.5 - bw * 2.4, own.color, bw * 0.8, otherOwner]); // the subject's own line
-      for (const [rad, c, w, edge] of lines) {
-        const corners = hexCorners(x, y, rad);
-        ctx.strokeStyle = c;
-        ctx.lineWidth = w;
-        ctx.beginPath();
-        for (let k = 0; k < 6; k++) {
-          if (!edge(nb[k])) continue;
-          const a = corners[(k + 5) % 6], b = corners[k];
-          ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
-        }
-        ctx.stroke();
+      if (terrainMode) {
+        this.hexPath(x, y, S + 0.5); ctx.fillStyle = rgba(mapCol(own), water(i) ? 0.05 : 0.1); ctx.fill();
+        ctx.lineCap = 'butt';
+        ctx.strokeStyle = rgba(mapCol(own), water(i) ? 0.25 : 0.42); ctx.lineWidth = S * 0.36; this.strokeEdges(x, y, S * 0.8, i, otherOwner, nb);
       }
+      ctx.strokeStyle = mapCol(lord); ctx.lineWidth = Math.max(1.5, S * 0.07); this.strokeEdges(x, y, S - Math.max(2, S * 0.09), i, outside, nb);
+      ctx.strokeStyle = INK; ctx.lineWidth = Math.max(1, S * 0.05); ctx.setLineDash([Math.max(2, S * 0.12), Math.max(2, S * 0.09)]);
+      this.strokeEdges(x, y, S - 0.5, i, outside, nb); ctx.setLineDash([]);
+      ctx.lineCap = 'round';
       // fronts: borders between tribes at war (each edge once)
       const corners = hexCorners(x, y, S);
       for (let k = 0; k < 6; k++) {
         const n = nb[k];
         if (n === null || n < i || g.tiles[n].owner < 0 || g.tiles[n].owner === tl.owner) continue;
-        if (explored && !explored[n]) continue;
+        if (!seen(n)) continue;
         if (!g.atWar(tl.owner, g.tiles[n].owner)) continue;
         warEdges.push(corners[(k + 5) % 6], corners[k]);
       }
-      if (!terrainMode) continue;
-      ctx.globalAlpha = 0.12;
-      this.hexPath(x, y, S);
-      ctx.fillStyle = own.color; ctx.fill();
-      ctx.globalAlpha = 1;
     }
     if (warEdges.length) {
-      ctx.strokeStyle = '#ff2a1a'; ctx.lineWidth = Math.max(2, S * 0.11); ctx.lineCap = 'butt';
-      ctx.setLineDash([Math.max(3, S * 0.22), Math.max(2, S * 0.16)]);
+      ctx.strokeStyle = SEAL; ctx.lineWidth = Math.max(2, S * 0.1); ctx.lineCap = 'butt';
+      ctx.setLineDash([Math.max(3, S * 0.22), Math.max(2, S * 0.14)]);
       ctx.beginPath();
       for (let k = 0; k < warEdges.length; k += 2) { ctx.moveTo(warEdges[k][0], warEdges[k][1]); ctx.lineTo(warEdges[k + 1][0], warEdges[k + 1][1]); }
       ctx.stroke(); ctx.setLineDash([]); ctx.lineCap = 'round';
@@ -6662,21 +6728,24 @@ class Renderer {
     for (const [i, kind] of this.highlights) {
       const [x, y] = this.tileCenter(i);
       this.hexPath(x, y, S * 0.86);
-      if (kind === 'move') { ctx.fillStyle = 'rgba(255,255,255,0.22)'; ctx.fill(); ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.lineWidth = 1.5; ctx.stroke(); }
-      else if (kind === 'attack') { ctx.fillStyle = 'rgba(255,60,40,0.28)'; ctx.fill(); ctx.strokeStyle = '#ff5a40'; ctx.lineWidth = 2.5; ctx.stroke(); }
-      else if (kind === 'capture') { ctx.fillStyle = 'rgba(255,200,40,0.3)'; ctx.fill(); ctx.strokeStyle = '#ffd040'; ctx.lineWidth = 2.5; ctx.stroke(); }
-      else if (kind === 'site') { ctx.strokeStyle = 'rgba(120,255,140,0.8)'; ctx.setLineDash([4, 3]); ctx.lineWidth = 2; ctx.stroke(); ctx.setLineDash([]); }
+      if (kind === 'move') { ctx.fillStyle = rgba(INK, 0.12); ctx.fill(); ctx.strokeStyle = rgba(INK, 0.55); ctx.lineWidth = 1.5; ctx.stroke(); }
+      else if (kind === 'attack') { ctx.fillStyle = 'rgba(160,30,20,0.22)'; ctx.fill(); ctx.strokeStyle = SEAL; ctx.lineWidth = 2.5; ctx.stroke(); }
+      else if (kind === 'capture') { ctx.fillStyle = 'rgba(200,150,30,0.28)'; ctx.fill(); ctx.strokeStyle = '#8a5a08'; ctx.lineWidth = 2.5; ctx.stroke(); }
+      else if (kind === 'site') { ctx.strokeStyle = '#3f7a3a'; ctx.setLineDash([4, 3]); ctx.lineWidth = 2; ctx.stroke(); ctx.setLineDash([]); }
     }
-    // cities
+    // cities (their names come later, above the units)
+    const onScreen = (x, y, m) => !(x < -m || y < -m || x > this.vw + m || y > this.vh + m);
+    const shownCities = [];
     for (const c of g.cities) {
-      if (explored && !explored[c.idx]) continue;
+      if (!seen(c.idx)) continue;
       const [x, y] = this.tileCenter(c.idx);
-      if (x < -S * 2 || y < -S * 2 || x > this.vw + S * 2 || y > this.vh + S * 2) continue;
+      if (!onScreen(x, y, S * 3)) continue;
       this.drawCity(c, x, y, S);
+      shownCities.push([c, x, y]);
     }
-    // fog overlay for explored-but-not-visible
+    // fog overlay for explored-but-not-visible: a sepia wash
     if (vis) {
-      ctx.fillStyle = 'rgba(8,14,22,0.42)';
+      ctx.fillStyle = 'rgba(110,90,60,0.3)';
       for (const i of list) {
         if (!explored[i] || vis[i]) continue;
         const [x, y] = this.tileCenter(i);
@@ -6684,10 +6753,11 @@ class Renderer {
         ctx.fill();
       }
     }
-    // units
+    // units; a city's own garrison rides on its plate unless it is the selected unit
     for (const u of g.units) {
       if (vis && !vis[u.idx]) continue;
       if (g.isHiddenFrom(u, this.viewer) && !this.revealAll) continue;
+      if (this.isGarrison(u) && !(this.selKind === 'unit' && this.selected === u.idx)) continue;
       let [x, y] = this.tileCenter(u.idx);
       const mv = this.anims.find(a => a.type === 'move' && a.uid === u.id);
       if (mv) {
@@ -6697,35 +6767,27 @@ class Renderer {
         const e = t * (2 - t);
         x = fx + (x - fx) * e; y = fy + (y - fy) * e;
       }
+      if (!onScreen(x, y, S * 2)) continue;
       this.drawUnit(u, x, y, S);
     }
     if (this.showYields) this.drawYields(list, explored);
+    for (const [c, x, y] of shownCities) this.drawCityLabel(c, x, y, S);
     // selection ring
     if (this.selected != null) {
       const [x, y] = this.tileCenter(this.selected);
       this.hexPath(x, y, S * 0.95);
-      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5; ctx.stroke();
+      ctx.strokeStyle = PAPER; ctx.lineWidth = 5; ctx.stroke();
+      ctx.strokeStyle = SEAL; ctx.lineWidth = 2.5; ctx.stroke();
     }
     if (this.hover != null) {
       const [x, y] = this.tileCenter(this.hover);
       this.hexPath(x, y, S * 0.95);
-      ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1.5; ctx.stroke();
-    }
-    if (this.hover != null && this.hoverLabel) {
-      const [x, y] = this.tileCenter(this.hover);
-      ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'center';
-      const lines = this.hoverLabel.split('\n');
-      const w = Math.max(...lines.map(l => ctx.measureText(l).width)) + 14;
-      const hgt = lines.length * 16 + 8;
-      ctx.fillStyle = 'rgba(10,14,20,0.92)'; ctx.strokeStyle = '#ff7a50'; ctx.lineWidth = 1;
-      ctx.fillRect(x - w / 2, y - S - hgt, w, hgt); ctx.strokeRect(x - w / 2, y - S - hgt, w, hgt);
-      ctx.fillStyle = '#fff';
-      lines.forEach((l, k) => ctx.fillText(l, x, y - S - hgt + 18 + k * 16));
+      ctx.strokeStyle = rgba(INK, 0.45); ctx.lineWidth = 1.5; ctx.stroke();
     }
     // goto path markers
     if (this.gotoMarks) for (const i of this.gotoMarks) {
       const [x, y] = this.tileCenter(i);
-      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = SEAL; ctx.lineWidth = 2; ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.arc(x, y, S * 0.3, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
     }
     if (this.showLabels && !terrainMode) this.drawRegionLabels(explored);
@@ -6736,11 +6798,11 @@ class Renderer {
       if (a.type === 'text') {
         const [x, y] = this.tileCenter(a.idx);
         ctx.globalAlpha = 1 - t;
-        ctx.font = `bold ${Math.max(12, S * 0.55)}px sans-serif`;
+        ctx.font = `bold ${Math.max(13, S * 0.55)}px ${SERIF}`;
         ctx.textAlign = 'center';
-        ctx.lineWidth = 3; ctx.strokeStyle = '#000';
+        ctx.lineWidth = 3.5; ctx.strokeStyle = '#2a1f14';
         ctx.strokeText(a.text, x, y - S * 0.6 - t * S);
-        ctx.fillStyle = a.color || '#fff';
+        ctx.fillStyle = a.color || PAPER;
         ctx.fillText(a.text, x, y - S * 0.6 - t * S);
         ctx.globalAlpha = 1;
       } else if (a.type === 'shot') {
@@ -6748,20 +6810,45 @@ class Renderer {
         let [x2, y2] = this.tileCenter(a.to);
         x2 = this.near(x1, x2);
         const px = x1 + (x2 - x1) * t, py = y1 + (y2 - y1) * t - Math.sin(t * Math.PI) * S * 0.8;
-        ctx.fillStyle = '#ffeb90';
-        ctx.beginPath(); ctx.arc(px, py, S * 0.1, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = INK;
+        ctx.beginPath(); ctx.arc(px, py, Math.max(2, S * 0.08), 0, Math.PI * 2); ctx.fill();
       } else if (a.type === 'flash') {
         const [x, y] = this.tileCenter(a.idx);
         this.hexPath(x, y, S);
-        ctx.fillStyle = `rgba(255,80,40,${0.5 * (1 - t)})`; ctx.fill();
+        ctx.fillStyle = `rgba(160,30,20,${0.45 * (1 - t)})`; ctx.fill();
       }
     }
+    // pointer text: an action preview from the UI wins over the info card
+    if (this.hover != null && this.hoverLabel) this.drawNote(this.hover, this.hoverLabel.split('\n').map((t, k) => [k ? 'n' : 'h', t]), true);
+    else if (this.hover != null && this.hoverCard && seen(this.hover)) {
+      const lines = this.tileInfo(this.hover);
+      if (lines.length) this.drawNote(this.hover, lines, false);
+    }
+  }
+
+  // Edges of a hex where test(neighbour) holds, stroked as one path.
+  strokeEdges(x, y, rad, i, test, nb = this.neighborDirs(i)) {
+    const ctx = this.ctx, cs = hexCorners(x, y, rad);
+    ctx.beginPath();
+    let any = false;
+    for (let k = 0; k < 6; k++) {
+      if (!test(nb[k])) continue;
+      const a = cs[(k + 5) % 6], b = cs[k];
+      ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); any = true;
+    }
+    if (any) ctx.stroke();
+  }
+
+  // A city's own unit standing in it.
+  isGarrison(u) {
+    const c = this.game.cityAt(u.idx);
+    return !!c && c.owner === u.owner;
   }
 
   // Fill for non-terrain map modes (land tiles only).
   modeFill(i) {
     const g = this.game, tl = g.tiles[i];
-    const NEUTRAL = '#3a3f45';
+    const NEUTRAL = '#c9bd9c';
     const city = tl.ownerCity != null ? g.cityById(tl.ownerCity) : null;
     const owner = tl.owner;
     switch (this.mapMode) {
@@ -6769,7 +6856,7 @@ class Renderer {
         if (owner < 0) return { fill: NEUTRAL };
         const lord = g.overlordOf?.(owner);
         // a vassal's land carries its overlord's stripes: spheres of influence at a glance
-        return lord != null ? { fill: g.players[owner].color, hatch: g.players[lord].color } : { fill: g.players[owner].color };
+        return lord != null ? { fill: mapCol(g.players[owner]), hatch: rgba(mapCol(g.players[lord]), 0.85) } : { fill: mapCol(g.players[owner]) };
       }
       case 'culture': {
         if (owner < 0 || !city) return { fill: NEUTRAL };
@@ -6778,17 +6865,17 @@ class Renderer {
         // a people under a foreign regime: their colour, striped with the ruler's
         if (!g.related(cul.id, g.players[owner].culture)) return { fill: cul.color, hatch: g.players[owner].color };
         const foreign = g.affinity(city) >= 2;
-        return { fill: cul.color, hatch: foreign ? 'rgba(0,0,0,0.45)' : null, thin: true };
+        return { fill: cul.color, hatch: foreign ? rgba(INK, 0.45) : null, thin: true };
       }
       case 'specialty': {
         if (city && owner >= 0) return { fill: SPECIALTY[city.specialty].color };
-        return { fill: shade(SPECIALTY[g.specialtyAt(i)].color, 0.45) };
+        return { fill: mix(SPECIALTY[g.specialtyAt(i)].color, NEUTRAL, 0.65) };
       }
       case 'unrest': {
         if (!city || owner < 0) return { fill: NEUTRAL };
-        if (owner !== this.viewer && !this.revealAll) return { fill: shade(g.players[owner].color, 0.4) };
-        const MOOD = { content: '#4caf50', calming: '#c8c840', restless: '#f09030', rioting: '#e04030', insurrection: '#901818' };
-        return { fill: MOOD[g.moodState(city)], hatch: city.subsidy ? ['', 'rgba(80,160,255,0.6)', 'rgba(80,160,255,0.85)', 'rgba(150,200,255,1)'][city.subsidy] : null, thin: city.subsidy < 3 };
+        if (owner !== this.viewer && !this.revealAll) return { fill: mix(g.players[owner].color, NEUTRAL, 0.7) };
+        const MOOD = { content: '#5c9a4a', calming: '#c2b44a', restless: '#d98a3a', rioting: '#b8432e', insurrection: '#6e1a12' };
+        return { fill: MOOD[g.moodState(city)], hatch: city.subsidy ? ['', 'rgba(40,90,170,0.5)', 'rgba(40,90,170,0.75)', 'rgba(40,90,170,0.95)'][city.subsidy] : null, thin: city.subsidy < 3 };
       }
     }
     return { fill: NEUTRAL };
@@ -6805,7 +6892,7 @@ class Renderer {
       if (!good) continue;
       const [x, y] = this.tileCenter(i);
       if (x < -S || y < -S || x > this.vw + S || y > this.vh + S) continue;
-      ctx.fillStyle = STRATEGIC[good].color; ctx.strokeStyle = '#111'; ctx.lineWidth = 1.5;
+      ctx.fillStyle = STRATEGIC[good].color; ctx.strokeStyle = INK; ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.arc(x, y - S * 0.45, Math.max(3, S * 0.16), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     }
     for (const r of g.routes || []) {
@@ -6818,16 +6905,16 @@ class Renderer {
         ctx.beginPath(); pts.forEach(([x, y], k) => k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke();
       };
       ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-      draw('rgba(0,0,0,0.6)', Math.max(4, S * 0.22), []);
-      draw(g.players[r.a].color, Math.max(2.5, S * 0.12), [S * 0.5, S * 0.5]);
+      draw(rgba(INK, 0.7), Math.max(4, S * 0.2), []);
+      draw(g.players[r.a].color, Math.max(2.5, S * 0.11), [S * 0.5, S * 0.5]);
       ctx.lineDashOffset = S * 0.5;
-      draw(g.players[r.b].color, Math.max(2.5, S * 0.12), [S * 0.5, S * 0.5]);
+      draw(g.players[r.b].color, Math.max(2.5, S * 0.11), [S * 0.5, S * 0.5]);
       ctx.lineDashOffset = 0; ctx.setLineDash([]);
       if (r.last?.raided != null || r.last?.blocked) {
         const [mx, my] = pts[Math.floor(pts.length / 2)];
-        ctx.fillStyle = r.last.raided != null ? '#ff3a2a' : '#999'; ctx.strokeStyle = '#111'; ctx.lineWidth = 1.5;
+        ctx.fillStyle = r.last.raided != null ? SEAL : '#7a6a55'; ctx.strokeStyle = INK; ctx.lineWidth = 1.5;
         ctx.beginPath(); ctx.arc(mx, my, Math.max(5, S * 0.22), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-        ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.max(9, S * 0.3)}px sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillStyle = PAPER; ctx.font = `bold ${Math.max(9, S * 0.3)}px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
         ctx.fillText(r.last.raided != null ? '!' : '×', mx, my + 1); ctx.textBaseline = 'alphabetic';
       }
     }
@@ -6889,12 +6976,12 @@ class Renderer {
     for (const r of this._labels) {
       const [x, y] = this.tileCenter(r.anchor);
       if (x < -200 || y < -50 || x > this.vw + 200 || y > this.vh + 50) continue;
-      const fs = Math.max(10, Math.min(30, S * (0.35 + Math.sqrt(r.size) * 0.09)));
-      ctx.font = `bold ${fs}px sans-serif`;
-      ctx.lineWidth = Math.max(3, fs * 0.22); ctx.strokeStyle = 'rgba(0,0,0,0.75)';
-      ctx.strokeText(r.text.toUpperCase(), x, y);
-      ctx.fillStyle = '#fff';
-      ctx.fillText(r.text.toUpperCase(), x, y);
+      const fs = Math.max(11, Math.min(30, S * (0.35 + Math.sqrt(r.size) * 0.09)));
+      ctx.font = `italic bold ${fs}px ${SERIF}`;
+      ctx.lineWidth = Math.max(3, fs * 0.25); ctx.strokeStyle = rgba(PAPER, 0.85); ctx.lineJoin = 'round';
+      ctx.strokeText(r.text, x, y);
+      ctx.fillStyle = INK;
+      ctx.fillText(r.text, x, y);
     }
     ctx.textBaseline = 'alphabetic';
   }
@@ -6947,322 +7034,364 @@ class Renderer {
     ctx.closePath();
   }
 
+  // Ink glyphs for terrain, drawn only at near zoom.
   drawTerrainGlyph(t, x, y, S, i) {
     const ctx = this.ctx;
     const jx = (((i * 13) % 7) - 3) * S * 0.03, jy = (((i * 29) % 5) - 2) * S * 0.03;
-    if (S < 14) return;
+    ctx.strokeStyle = rgba(INK, 0.72); ctx.fillStyle = rgba(INK, 0.72); ctx.lineWidth = Math.max(0.8, S * 0.04); ctx.lineCap = 'round';
     switch (t) {
-      case 'forest': {
-        ctx.fillStyle = '#2a5e2a';
-        for (const [dx, dy] of [[-0.3, 0.05], [0.25, -0.1], [0, 0.3]]) {
+      case 'forest':
+        for (const [dx, dy] of [[-0.3, 0.1], [0.2, -0.2], [0.05, 0.32], [0.38, 0.16], [-0.12, -0.24]]) {
           const px = x + dx * S + jx, py = y + dy * S + jy;
-          ctx.beginPath(); ctx.moveTo(px, py - S * 0.32); ctx.lineTo(px + S * 0.18, py + S * 0.05); ctx.lineTo(px - S * 0.18, py + S * 0.05); ctx.closePath(); ctx.fill();
+          ctx.beginPath(); ctx.arc(px, py - S * 0.08, S * 0.1, 0, Math.PI * 2); ctx.fillStyle = 'rgba(110,130,80,0.9)'; ctx.fill(); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(px, py + S * 0.02); ctx.lineTo(px, py + S * 0.1); ctx.stroke();
         }
         break;
-      }
-      case 'hills': {
-        ctx.strokeStyle = '#7a6a3a'; ctx.lineWidth = Math.max(1.2, S * 0.07);
-        for (const [dx, dy] of [[-0.25, 0.1], [0.22, -0.12]]) {
-          ctx.beginPath(); ctx.arc(x + dx * S + jx, y + dy * S + S * 0.15 + jy, S * 0.25, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke();
+      case 'hills':
+        for (const [dx, dy] of [[-0.22, 0.12], [0.22, -0.08]]) {
+          const px = x + dx * S + jx, py = y + dy * S + jy;
+          ctx.beginPath(); ctx.arc(px, py + S * 0.15, S * 0.22, Math.PI * 1.05, Math.PI * 1.95); ctx.stroke();
+          for (let k = 0; k < 3; k++) { ctx.beginPath(); ctx.moveTo(px + S * (0.02 + k * 0.05), py - S * 0.02 + k * S * 0.03); ctx.lineTo(px + S * (0.06 + k * 0.05), py + S * 0.1); ctx.stroke(); }
         }
         break;
-      }
-      case 'mountain': {
-        ctx.fillStyle = '#6c6762';
-        ctx.beginPath(); ctx.moveTo(x - S * 0.5, y + S * 0.3); ctx.lineTo(x - S * 0.1, y - S * 0.42); ctx.lineTo(x + S * 0.25, y + S * 0.3); ctx.fill();
-        ctx.fillStyle = '#7b7671';
-        ctx.beginPath(); ctx.moveTo(x - S * 0.05, y + S * 0.3); ctx.lineTo(x + S * 0.25, y - S * 0.2); ctx.lineTo(x + S * 0.55, y + S * 0.3); ctx.fill();
-        ctx.fillStyle = '#f0f0f0';
-        ctx.beginPath(); ctx.moveTo(x - S * 0.1, y - S * 0.42); ctx.lineTo(x - S * 0.2, y - S * 0.22); ctx.lineTo(x, y - S * 0.22); ctx.fill();
+      case 'mountain':
+        ctx.beginPath(); ctx.moveTo(x - S * 0.48, y + S * 0.3); ctx.lineTo(x - S * 0.08, y - S * 0.42); ctx.lineTo(x + S * 0.34, y + S * 0.3);
+        ctx.fillStyle = '#d9cdb2'; ctx.fill(); ctx.stroke();
+        for (let k = 0; k < 5; k++) { ctx.beginPath(); ctx.moveTo(x - S * 0.08 + k * S * 0.06, y - S * 0.38 + k * S * 0.12); ctx.lineTo(x - S * 0.02 + k * S * 0.06, y + S * 0.28); ctx.stroke(); }
         break;
-      }
-      case 'marsh': {
-        ctx.strokeStyle = '#3e5a48'; ctx.lineWidth = Math.max(1, S * 0.05);
+      case 'marsh':
         for (let k = -1; k <= 1; k++) {
-          ctx.beginPath(); ctx.moveTo(x - S * 0.3 + jx, y + k * S * 0.22 + jy); ctx.lineTo(x + S * 0.3 + jx, y + k * S * 0.22 + jy); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(x - S * 0.25 + jx, y + k * S * 0.2 + jy); ctx.lineTo(x + S * 0.05 + jx, y + k * S * 0.2 + jy); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(x + S * 0.12 + jx, y + k * S * 0.2 + jy); ctx.lineTo(x + S * 0.12 + jx, y + k * S * 0.2 - S * 0.12 + jy); ctx.stroke();
         }
-        ctx.strokeStyle = '#7a9a5a';
-        ctx.beginPath(); ctx.moveTo(x + S * 0.15, y + S * 0.1); ctx.lineTo(x + S * 0.12, y - S * 0.25); ctx.moveTo(x + S * 0.22, y + S * 0.1); ctx.lineTo(x + S * 0.28, y - S * 0.18); ctx.stroke();
         break;
-      }
-      case 'desert': {
-        ctx.strokeStyle = '#c9b06a'; ctx.lineWidth = Math.max(1, S * 0.05);
-        ctx.beginPath(); ctx.moveTo(x - S * 0.4 + jx, y + jy); ctx.quadraticCurveTo(x - S * 0.1 + jx, y - S * 0.2 + jy, x + S * 0.2 + jx, y + jy); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(x - S * 0.1 - jx, y + S * 0.25); ctx.quadraticCurveTo(x + S * 0.15, y + S * 0.05, x + S * 0.4, y + S * 0.25); ctx.stroke();
+      case 'desert':
+        for (let k = 0; k < 6; k++) { ctx.beginPath(); ctx.arc(x + ((k * 37) % 9 - 4) * S * 0.08, y + ((k * 53) % 7 - 3) * S * 0.08, Math.max(0.6, S * 0.02), 0, Math.PI * 2); ctx.fill(); }
         break;
-      }
-      case 'steppe': {
-        ctx.strokeStyle = '#a69d55'; ctx.lineWidth = Math.max(1, S * 0.045);
-        for (const [dx, dy] of [[-0.25, 0.1], [0.2, -0.15], [0.1, 0.3]]) {
+      case 'steppe':
+        for (const [dx, dy] of [[-0.22, 0.1], [0.2, -0.12], [0.05, 0.28]]) {
           const px = x + dx * S + jx, py = y + dy * S + jy;
-          ctx.beginPath(); ctx.moveTo(px - S * 0.08, py - S * 0.12); ctx.lineTo(px, py); ctx.lineTo(px + S * 0.08, py - S * 0.12); ctx.moveTo(px, py); ctx.lineTo(px, py - S * 0.15); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(px - S * 0.06, py - S * 0.1); ctx.lineTo(px, py); ctx.lineTo(px + S * 0.06, py - S * 0.1); ctx.stroke();
         }
         break;
-      }
-      case 'plains': {
-        ctx.fillStyle = 'rgba(255,255,255,0.08)';
-        ctx.beginPath(); ctx.arc(x + jx, y + jy, S * 0.25, 0, Math.PI * 2); ctx.fill();
+      case 'ocean': case 'shallows':
+        ctx.strokeStyle = rgba(INK, 0.16);
+        ctx.beginPath(); ctx.moveTo(x - S * 0.25 + jx, y + jy); ctx.quadraticCurveTo(x - S * 0.12 + jx, y - S * 0.08 + jy, x + jx, y + jy); ctx.quadraticCurveTo(x + S * 0.12 + jx, y + S * 0.08 + jy, x + S * 0.25 + jx, y + jy); ctx.stroke();
         break;
-      }
-      case 'ocean': case 'shallows': {
-        ctx.strokeStyle = t === 'ocean' ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.15)';
-        ctx.lineWidth = Math.max(1, S * 0.05);
-        ctx.beginPath(); ctx.moveTo(x - S * 0.3 + jx, y + jy); ctx.quadraticCurveTo(x - S * 0.15 + jx, y - S * 0.12 + jy, x + jx, y + jy); ctx.quadraticCurveTo(x + S * 0.15 + jx, y + S * 0.12 + jy, x + S * 0.3 + jx, y + jy); ctx.stroke();
-        break;
-      }
     }
   }
 
+  // Improvements sit in the lower-left of the tile so a unit token (lower right) never hides them.
   drawImprovement(k, x, y, S) {
     const ctx = this.ctx;
-    ctx.lineWidth = Math.max(1, S * 0.05);
+    ctx.lineWidth = Math.max(1, S * 0.045); ctx.lineCap = 'round';
+    const ix = x - S * 0.22, iy = y + S * 0.28;
     switch (k) {
-      case 'farm': case 'irrigate': case 'reedbeds':
-        ctx.strokeStyle = k === 'farm' ? '#e8d050' : k === 'irrigate' ? '#50c8e0' : '#a0c070';
-        for (let d = -2; d <= 2; d++) { ctx.beginPath(); ctx.moveTo(x - S * 0.45, y + d * S * 0.12); ctx.lineTo(x + S * 0.45, y + d * S * 0.12); ctx.stroke(); }
+      case 'farm': case 'bigfarm': case 'irrigate': case 'reedbeds': {
+        ctx.strokeStyle = k === 'irrigate' ? '#3f7f95' : k === 'reedbeds' ? '#5f7a40' : '#8a6a1e';
+        const rows = k === 'bigfarm' ? 4 : 3;
+        for (let d = 0; d < rows; d++) { ctx.beginPath(); ctx.moveTo(ix - S * 0.22, iy - S * 0.12 + d * S * 0.08); ctx.lineTo(ix + S * 0.2, iy - S * 0.12 + d * S * 0.08); ctx.stroke(); }
         break;
+      }
       case 'pasture':
-        ctx.strokeStyle = '#7a5a3a';
-        ctx.strokeRect(x - S * 0.35, y - S * 0.25, S * 0.7, S * 0.5);
+        ctx.strokeStyle = '#6a4a2a';
+        ctx.strokeRect(ix - S * 0.18, iy - S * 0.14, S * 0.36, S * 0.24);
         break;
       case 'lumber':
-        ctx.fillStyle = '#8a5a2a';
-        ctx.fillRect(x - S * 0.3, y + S * 0.15, S * 0.6, S * 0.1); ctx.fillRect(x - S * 0.25, y + S * 0.03, S * 0.5, S * 0.1);
+        ctx.fillStyle = '#8a5a2a'; ctx.strokeStyle = INK; ctx.lineWidth = 0.8;
+        for (const o of [0, -0.09]) { ctx.beginPath(); ctx.rect(ix - S * 0.18, iy + o * S, S * 0.36, S * 0.07); ctx.fill(); ctx.stroke(); }
         break;
-      case 'mine': case 'quarry':
-        ctx.fillStyle = '#2a2a2a';
-        ctx.beginPath(); ctx.arc(x, y + S * 0.15, S * 0.16, Math.PI, 0); ctx.fill();
-        ctx.fillStyle = k === 'mine' ? '#c0c0d8' : '#d8d0b0';
-        ctx.fillRect(x - S * 0.22, y + S * 0.15, S * 0.44, S * 0.06);
+      case 'mine': case 'quarry': case 'bogpit':
+        ctx.fillStyle = INK;
+        ctx.beginPath(); ctx.arc(ix, iy + S * 0.04, S * 0.13, Math.PI, 0); ctx.fill();
+        ctx.fillStyle = k === 'quarry' ? '#d8d0b0' : '#a9a9b8';
+        ctx.fillRect(ix - S * 0.18, iy + S * 0.04, S * 0.36, S * 0.05);
+        break;
+      case 'hunt': case 'gather': case 'plantation': case 'fishery': case 'whaling':
+        ctx.strokeStyle = INK; ctx.fillStyle = k === 'fishery' || k === 'whaling' ? '#5a8a9a' : '#a07a3a';
+        ctx.beginPath(); ctx.arc(ix, iy, S * 0.08, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
         break;
     }
   }
 
-  // Yields overlay: what each improved tile in a city's land makes, and which ones a citizen works.
-  // Worked tiles get a filled badge with the owner's color; placed-by-hand ones a pin. The selected
-  // city's land is outlined and its center shows its free food.
+  // Yields overlay. With a city selected: every tile of its land, worked ones outlined solid and
+  // unworked dashed, each with its yield as pips (food dots, labour squares, a good's coloured
+  // disc). With no city selected: only the tiles your cities work, so the map stays readable.
   drawYields(list, explored) {
     const g = this.game, ctx = this.ctx, S = this.size;
-    if (S < 9) return;
+    if (S < 12) return;
     const jobs = g.jobsOn?.();
-    const selCity = this.selected != null ? g.cityAt(this.selected) : null;
+    const selCity = this.selected != null && this.selKind !== 'unit' ? g.cityAt(this.selected) : null;
     const cache = new Map();
     const workedBy = (c) => {
       if (!cache.has(c.id)) cache.set(c.id, new Set(jobs ? g.jobs(c).tiles : g.cityTiles(c)));
       return cache.get(c.id);
     };
-    const fs = Math.max(9, Math.round(S * 0.36));
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     for (const i of list) {
       if (explored && !explored[i]) continue;
       const tl = g.tiles[i];
       if (tl.ownerCity == null) continue;
       const c = g.cityById(tl.ownerCity);
       if (!c) continue;
-      if (!this.revealAll && c.owner !== this.viewer && c !== selCity) continue;
+      if (selCity ? c !== selCity : (!this.revealAll && c.owner !== this.viewer)) continue;
       const [x, y] = this.tileCenter(i);
       if (x < -S || y < -S || x > this.vw + S || y > this.vh + S) continue;
-      if (selCity && c === selCity) {
-        this.hexPath(x, y, S * 0.9);
-        ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 1.2; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
-      }
       if (i === c.idx) {
-        if (jobs && c === selCity) this.yieldBadge(x + S * 0.55, y - S * 0.55, `+${CENTER_FOOD}`, STRATEGIC.food.color, true, false, g.players[c.owner].color, fs);
+        if (jobs && c === selCity) this.pips(x, y - S * 0.95, [['food', CENTER_FOOD]], true, '+');
         continue;
       }
-      let label, color;
-      if (jobs) { // every tile yields something: food first, then labor (⚒), then a good
-        const o = g.tileOut(c, i), r = (n) => String(Math.round(n * 10) / 10);
-        const bits = [o.food ? r(o.food) : '', o.prod ? r(o.prod) + '⚒' : '', o.good && o.n ? STRATEGIC[o.good].short + (o.n !== 1 ? r(o.n) : '') : ''].filter(Boolean);
-        if (!bits.length) continue;
-        label = bits.join(' ');
-        color = o.good ? STRATEGIC[o.good].color : o.food ? STRATEGIC.food.color : '#d8b070';
+      const worked = workedBy(c).has(i);
+      if (!selCity && !worked) continue;
+      let items;
+      if (jobs) {
+        const o = g.tileOut(c, i);
+        items = [];
+        if (o.food) items.push(['food', o.food]);
+        if (o.prod) items.push(['prod', o.prod]);
+        if (o.good && o.n) items.push([o.good, o.n]);
       } else {
         const good = g.tileYield(i);
         if (!tl.imp || !good) continue;
-        label = good === 'food' ? '1' : STRATEGIC[good].short;
-        color = STRATEGIC[good].color;
+        items = [[good, 1]];
       }
-      const worked = workedBy(c).has(i);
-      const pinned = jobs && g.pinnedTile(c, i);
-      this.yieldBadge(x, y + S * 0.48, label, color, worked, pinned, g.players[c.owner].color, fs);
+      if (!items.length) continue;
+      if (selCity) {
+        this.hexPath(x, y, S * 0.88);
+        ctx.strokeStyle = worked ? rgba(INK, 0.85) : rgba(INK, 0.4); ctx.lineWidth = worked ? 2 : 1;
+        ctx.setLineDash(worked ? [] : [3, 3]); ctx.stroke(); ctx.setLineDash([]);
+      }
+      this.pips(x, y - S * 0.2, items, worked, '', jobs && g.pinnedTile(c, i), g.players[c.owner].color);
+    }
+  }
+  // A row of yield pips centred at (x, y). Up to 4 of a kind draw as pips; more as a number.
+  pips(x, y, items, worked, prefix = '', pinned = false, ownerCol = null) {
+    const ctx = this.ctx, S = this.size;
+    const r = Math.max(2.8, Math.min(6, S * 0.12)), gap = r * 2.25;
+    const marks = [];
+    for (const [k, n] of items) {
+      const whole = Math.round(n * 2) / 2;
+      if (whole > 4 || prefix) marks.push({ k, txt: prefix + (Math.round(n * 10) / 10) });
+      else for (let q = 0; q < Math.floor(whole); q++) marks.push({ k });
+      if (whole % 1 && whole <= 4 && !prefix) marks.push({ k, half: true });
+    }
+    ctx.font = `bold ${Math.max(9, Math.round(r * 2.2))}px ${SERIF}`;
+    const widths = marks.map(m => (m.txt ? ctx.measureText(m.txt).width + r * 2.6 : gap));
+    const total = widths.reduce((a, b) => a + b, 0);
+    let px = x - total / 2;
+    // a pale backing strip keeps the pips legible on any ground
+    rrect(ctx, px - r * 0.6, y - r * 1.4, total + r * 1.2, r * 2.8, r * 1.4);
+    ctx.fillStyle = worked ? 'rgba(239,228,200,0.92)' : 'rgba(239,228,200,0.55)'; ctx.fill();
+    if (worked && ownerCol) { ctx.strokeStyle = ownerCol; ctx.lineWidth = 1.5; ctx.stroke(); }
+    ctx.globalAlpha = worked ? 1 : 0.6;
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    marks.forEach((m, n) => {
+      const cx = px + r * 1.1;
+      const col = m.k === 'food' ? '#c9a227' : m.k === 'prod' ? '#9a5a2e' : STRATEGIC[m.k]?.color || '#888';
+      ctx.fillStyle = col; ctx.strokeStyle = INK; ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (m.k === 'prod') ctx.rect(cx - r * 0.85, y - r * 0.85, r * 1.7, r * 1.7); else ctx.arc(cx, y, r, 0, Math.PI * 2);
+      if (m.half) { ctx.save(); ctx.clip(); ctx.fillRect(cx - r, y - r, r, r * 2); ctx.restore(); ctx.stroke(); }
+      else { ctx.fill(); ctx.stroke(); }
+      if (m.txt) { ctx.fillStyle = INK; ctx.fillText(m.txt, cx + r * 1.3, y + 0.5); }
+      px += widths[n];
+    });
+    ctx.globalAlpha = 1;
+    if (pinned) { // placed by hand: a wax-seal dot on the right
+      ctx.beginPath(); ctx.arc(x + total / 2 + r * 0.9, y - r, r * 0.75, 0, Math.PI * 2);
+      ctx.fillStyle = SEAL; ctx.fill(); ctx.strokeStyle = PAPER; ctx.lineWidth = 1; ctx.stroke();
     }
     ctx.textBaseline = 'alphabetic';
   }
-  yieldBadge(x, y, label, color, worked, pinned, ownerCol, fs) {
-    const ctx = this.ctx;
-    ctx.font = `bold ${fs}px sans-serif`;
-    const w = Math.max(fs * 1.5, ctx.measureText(label).width + fs * 0.7), h = fs * 1.25;
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(x - w / 2, y - h / 2, w, h, h / 2); else ctx.rect(x - w / 2, y - h / 2, w, h);
-    ctx.fillStyle = worked ? 'rgba(12,18,26,0.92)' : 'rgba(12,18,26,0.45)';
-    ctx.fill();
-    ctx.lineWidth = worked ? 2 : 1;
-    ctx.strokeStyle = worked ? ownerCol : 'rgba(255,255,255,0.35)';
-    ctx.stroke();
-    ctx.fillStyle = worked ? color : 'rgba(220,220,220,0.55)';
-    ctx.fillText(label, x, y + 0.5);
-    if (worked) { // a citizen: small head above the badge
-      ctx.beginPath(); ctx.arc(x - w / 2 + 1, y - h / 2 + 1, fs * 0.28, 0, Math.PI * 2);
-      ctx.fillStyle = ownerCol; ctx.fill(); ctx.strokeStyle = '#111'; ctx.lineWidth = 1; ctx.stroke();
-    }
-    if (pinned) { // placed by hand: a white pin on the right
-      const px = x + w / 2, py = y - h / 2;
-      ctx.beginPath(); ctx.arc(px, py, fs * 0.26, 0, Math.PI * 2); ctx.fillStyle = '#fff'; ctx.fill();
-      ctx.strokeStyle = '#c03030'; ctx.lineWidth = 1.5; ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(px, py + fs * 0.26); ctx.lineTo(px, py + fs * 0.6); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
-    }
-  }
 
+  // City plate: a cream disc ringed in the owner's colour, with ink houses for its size.
   drawCity(c, x, y, S) {
-    const ctx = this.ctx, g = this.game;
-    const col = g.players[c.owner].color;
-    const spec = SPECIALTY[c.specialty];
-    // base plate in specialty color
-    ctx.fillStyle = spec.color;
-    ctx.strokeStyle = '#111'; ctx.lineWidth = 1.5;
-    this.hexPath(x, y, S * 0.62); ctx.fill(); ctx.stroke();
-    // buildings: houses count by level
-    const n = Math.min(5, 1 + Math.floor(c.level / 2));
-    const pos = [[0, -0.1], [-0.25, 0.1], [0.25, 0.1], [-0.12, 0.3], [0.14, 0.3]];
-    for (let k = 0; k < n; k++) {
-      const [dx, dy] = pos[k];
-      const hx = x + dx * S, hy = y + dy * S, w = S * 0.22;
-      ctx.fillStyle = col;
-      ctx.fillRect(hx - w / 2, hy - w * 0.4, w, w * 0.7);
-      ctx.fillStyle = g.players[c.owner].color2 || '#5a3a2a';
-      ctx.beginPath(); ctx.moveTo(hx - w * 0.6, hy - w * 0.4); ctx.lineTo(hx, hy - w); ctx.lineTo(hx + w * 0.6, hy - w * 0.4); ctx.fill();
-      ctx.strokeStyle = '#111'; ctx.lineWidth = 0.8; ctx.strokeRect(hx - w / 2, hy - w * 0.4, w, w * 0.7);
-    }
+    const ctx = this.ctx, g = this.game, p = g.players[c.owner];
+    const near = S >= NEAR;
+    const R = near ? S * 0.5 : Math.max(5, S * 0.48);
+    ctx.beginPath(); ctx.arc(x + 1.5, y + 2, R, 0, Math.PI * 2); ctx.fillStyle = 'rgba(60,40,20,0.3)'; ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2); ctx.fillStyle = PAPER; ctx.fill();
+    ctx.strokeStyle = mapCol(p); ctx.lineWidth = Math.max(2, S * 0.09); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x, y, R + Math.max(1, S * 0.045), 0, Math.PI * 2); ctx.strokeStyle = INK; ctx.lineWidth = 1.2; ctx.stroke();
     if (c.buildings.includes('walls')) {
-      ctx.strokeStyle = '#ddd'; ctx.lineWidth = Math.max(1.5, S * 0.07);
-      this.hexPath(x, y, S * 0.7); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, R + S * 0.12, 0, Math.PI * 2);
+      ctx.setLineDash([Math.max(2, S * 0.08), Math.max(1.5, S * 0.05)]); ctx.lineWidth = Math.max(2, S * 0.07); ctx.strokeStyle = INK; ctx.stroke(); ctx.setLineDash([]);
     }
-    if (c.capital) {
-      ctx.fillStyle = '#ffd700';
-      const sx = x, sy = y - S * 0.62;
-      ctx.beginPath();
-      for (let k = 0; k < 5; k++) {
-        const a = -Math.PI / 2 + k * Math.PI * 2 / 5, a2 = a + Math.PI / 5;
-        ctx.lineTo(sx + Math.cos(a) * S * 0.16, sy + Math.sin(a) * S * 0.16);
-        ctx.lineTo(sx + Math.cos(a2) * S * 0.07, sy + Math.sin(a2) * S * 0.07);
+    if (near) {
+      const n = Math.min(5, 1 + Math.floor(c.level / 2));
+      const pos = [[0, -0.13], [-0.21, 0.05], [0.21, 0.05], [-0.1, 0.23], [0.12, 0.23]];
+      for (let k = 0; k < n; k++) {
+        const [dx, dy] = pos[k], hx = x + dx * S, hy = y + dy * S, w = S * 0.16;
+        ctx.beginPath(); ctx.moveTo(hx - w / 2, hy + w * 0.4); ctx.lineTo(hx - w / 2, hy - w * 0.2); ctx.lineTo(hx, hy - w * 0.65); ctx.lineTo(hx + w / 2, hy - w * 0.2); ctx.lineTo(hx + w / 2, hy + w * 0.4); ctx.closePath();
+        ctx.fillStyle = k === 0 ? p.color : '#f6efdc'; ctx.fill(); ctx.strokeStyle = INK; ctx.lineWidth = 1; ctx.stroke();
       }
-      ctx.fill();
-    }
-    // label
-    if (S >= 14) {
-      const fs = Math.max(10, Math.min(15, S * 0.42));
-      ctx.font = `bold ${fs}px sans-serif`;
-      ctx.textAlign = 'center';
-      const cutOff = c.owner === this.viewer && !g.isConnected(c);
-      const label = `${c.level} ${c.name}${cutOff ? ' ⚠' : ''}`;
-      const tw = ctx.measureText(label).width + 10;
-      const ly = y + S * 0.95;
-      ctx.fillStyle = 'rgba(10,10,15,0.78)';
-      ctx.fillRect(x - tw / 2, ly - fs * 0.85, tw, fs * 1.25);
-      ctx.fillStyle = col;
-      ctx.fillRect(x - tw / 2, ly - fs * 0.85, 4, fs * 1.25);
-      ctx.fillStyle = g.players[c.owner].color2 || col;
-      ctx.fillRect(x - tw / 2 + 4, ly - fs * 0.85, 2, fs * 1.25);
-      ctx.fillStyle = '#fff';
-      ctx.fillText(label, x, ly + fs * 0.1);
-      // unrest marker
-      if (c.owner === this.viewer || this.revealAll) {
-        const un = g.unrest(c).net;
-        if (un > 0 || (c.unrest || 0) >= 6 || c.subsidy) {
-          const mx = x + tw / 2 + 7, my = ly - fs * 0.25;
-          ctx.fillStyle = (c.unrest || 0) >= 6 ? '#ff4030' : un > 0 ? '#ffa030' : '#70b0e0';
-          ctx.beginPath(); ctx.arc(mx, my, 7, 0, Math.PI * 2); ctx.fill();
-          ctx.fillStyle = '#111'; ctx.font = 'bold 11px sans-serif'; ctx.fillText(un > 0 || (c.unrest || 0) >= 6 ? '!' : '$', mx, my + 4);
-          ctx.font = `bold ${fs}px sans-serif`;
-        }
-      }
-      // pop pips
-      const { need, filled } = g.growthPips(c);
-      const pw = Math.min(6, (tw - 8) / need);
-      for (let k = 0; k < need; k++) {
-        ctx.fillStyle = k < filled ? '#7ddc6a' : 'rgba(255,255,255,0.25)';
-        ctx.fillRect(x - (need * pw) / 2 + k * pw + 0.5, ly + fs * 0.45, pw - 1, 3);
-      }
+      // the garrison: a small token on the plate's rim
+      const gu = this.garrisonOf(c);
+      if (gu && !(this.selKind === 'unit' && this.selected === c.idx)) this.token(gu, x + R * 0.82, y + R * 0.62, S * 0.17, true);
+    } else {
+      ctx.fillStyle = INK; ctx.font = `bold ${Math.round(R * 1.1)}px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(c.level), x, y + 0.5); ctx.textBaseline = 'alphabetic';
     }
   }
+  garrisonOf(c) {
+    const u = this.game.unitAt(c.idx);
+    if (!u || u.owner !== c.owner) return null;
+    if (!this.revealAll && this.game.isHiddenFrom(u, this.viewer)) return null;
+    const vis = this.revealAll ? null : (this.game.players[this.viewer]._vis || null);
+    return vis && !vis[c.idx] ? null : u;
+  }
 
-  drawUnit(u, x, y, S) {
+  // City name, drawn after units so a token never covers it: italic serif name with flags,
+  // then a line with its size and trouble, then its growth bar.
+  drawCityLabel(c, x, y, S) {
+    if (S < 13) return;
     const ctx = this.ctx, g = this.game;
-    const col = g.players[u.owner].color;
-    const U = UNITS[u.type];
-    const embarked = g.embarked(u);
-    const rad = S * 0.36;
-    const cy = y - S * 0.05;
-    if (embarked || U.traits?.includes('naval')) {
-      ctx.fillStyle = '#6a4a2a';
-      ctx.beginPath(); ctx.moveTo(x - rad * 1.3, cy + rad * 0.3); ctx.lineTo(x + rad * 1.3, cy + rad * 0.3); ctx.lineTo(x + rad * 0.9, cy + rad * 0.9); ctx.lineTo(x - rad * 0.9, cy + rad * 0.9); ctx.closePath(); ctx.fill();
+    const mine = c.owner === this.viewer || this.revealAll;
+    const fs = Math.max(11, Math.min(16, S * 0.46));
+    const ly = y + (S >= NEAR ? S * 0.82 : S * 0.75);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+    const label = c.name + (c.capital ? ' ✠' : '');
+    ctx.font = `italic bold ${fs}px ${SERIF}`;
+    const tw = ctx.measureText(label).width;
+    ctx.lineWidth = 4; ctx.strokeStyle = rgba(PAPER, 0.92); ctx.strokeText(label, x, ly);
+    ctx.fillStyle = INK; ctx.fillText(label, x, ly);
+    // size and trouble
+    let sub = 'pop. ' + c.level, bad = false;
+    if (mine) {
+      const un = g.unrest(c).net, riot = (c.unrest || 0) >= 6;
+      if (riot) { sub += ' · rioting'; bad = true; } else if (un > 0) { sub += ' · unrest'; bad = true; }
+      if (c.owner === this.viewer && !g.isConnected(c)) { sub += ' · cut off'; bad = true; }
     }
-    ctx.fillStyle = 'rgba(0,0,0,0.35)';
-    ctx.beginPath(); ctx.ellipse(x, y + rad * 0.85, rad * 0.9, rad * 0.3, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = col;
-    ctx.strokeStyle = g.players[u.owner].color2 || '#111';
-    ctx.lineWidth = Math.max(2, rad * 0.22);
-    ctx.beginPath();
-    if (U.traits?.includes('mounted')) {
-      ctx.moveTo(x, cy - rad); ctx.lineTo(x + rad, cy); ctx.lineTo(x, cy + rad); ctx.lineTo(x - rad, cy); ctx.closePath();
-    } else if (U.rng > 1) {
-      ctx.moveTo(x, cy - rad); ctx.lineTo(x + rad * 0.95, cy + rad * 0.75); ctx.lineTo(x - rad * 0.95, cy + rad * 0.75); ctx.closePath();
-    } else if (u.type === 'settler') {
-      ctx.rect(x - rad * 0.8, cy - rad * 0.8, rad * 1.6, rad * 1.6);
-    } else {
-      ctx.arc(x, cy, rad, 0, Math.PI * 2);
+    const fs2 = Math.round(fs * 0.76), sy = ly + fs * 0.95;
+    ctx.font = `${fs2}px ${SERIF}`;
+    ctx.lineWidth = 3; ctx.strokeText(sub, x, sy);
+    ctx.fillStyle = bad ? SEAL : rgba(INK, 0.85); ctx.fillText(sub, x, sy);
+    if (S >= NEAR) { // growth toward the next level
+      const { need, filled } = g.growthPips(c);
+      const bw = Math.max(26, Math.min(tw, 70)), by = sy + fs2 * 0.75;
+      ctx.fillStyle = rgba(PAPER, 0.9); ctx.fillRect(x - bw / 2 - 1, by - 1, bw + 2, 5);
+      ctx.fillStyle = '#6b8f3a'; ctx.fillRect(x - bw / 2, by, bw * Math.min(1, need ? filled / need : 0), 3);
+      ctx.strokeStyle = rgba(INK, 0.6); ctx.lineWidth = 0.8; ctx.strokeRect(x - bw / 2, by, bw, 3);
     }
-    ctx.fill(); ctx.stroke();
-    ctx.fillStyle = '#fff';
-    ctx.font = `bold ${Math.max(9, rad * 1.05)}px sans-serif`;
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.lineWidth = 2.5; ctx.strokeStyle = 'rgba(0,0,0,0.7)';
-    const gl = U.glyph;
-    ctx.strokeText(gl, x, cy + (U.rng > 1 ? rad * 0.2 : 0));
-    ctx.fillText(gl, x, cy + (U.rng > 1 ? rad * 0.2 : 0));
     ctx.textBaseline = 'alphabetic';
-    if (u.vet) {
-      ctx.fillStyle = '#ffd700'; ctx.strokeStyle = '#111'; ctx.lineWidth = 1;
-      const sx = x + rad * 0.95, sy = cy - rad * 0.85, r1 = Math.max(3, rad * 0.32);
-      ctx.beginPath();
-      for (let k = 0; k < 5; k++) { const a = -Math.PI / 2 + k * Math.PI * 0.4, a2 = a + Math.PI * 0.2; ctx.lineTo(sx + Math.cos(a) * r1, sy + Math.sin(a) * r1); ctx.lineTo(sx + Math.cos(a2) * r1 * 0.45, sy + Math.sin(a2) * r1 * 0.45); }
-      ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+
+  // A unit: an owner-coloured token with an ink rim and an icon for what it is. At far zoom a dot.
+  drawUnit(u, x, y, S) {
+    const ctx = this.ctx, g = this.game, p = g.players[u.owner];
+    if (S < NEAR) {
+      ctx.beginPath(); ctx.arc(x + S * 0.28, y + S * 0.25, Math.max(2.5, S * 0.18), 0, Math.PI * 2);
+      ctx.fillStyle = p.color; ctx.fill(); ctx.strokeStyle = INK; ctx.lineWidth = 1; ctx.stroke();
+      return;
     }
-    // hp bar
+    this.token(u, x + S * 0.2, y + S * 0.2, S * 0.27, false);
+  }
+  token(u, cx, cy, r, small) {
+    const ctx = this.ctx, g = this.game, p = g.players[u.owner], U = UNITS[u.type];
+    const kind = g.embarked(u) ? 'ship' : unitClass(u.type);
+    ctx.beginPath(); ctx.arc(cx + 1.5, cy + 2, r, 0, Math.PI * 2); ctx.fillStyle = 'rgba(60,40,20,0.35)'; ctx.fill();
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fillStyle = p.color; ctx.fill();
+    ctx.strokeStyle = INK; ctx.lineWidth = small ? 1.2 : 1.6; ctx.stroke();
+    if (!small) { ctx.beginPath(); ctx.arc(cx, cy, r * 0.8, 0, Math.PI * 2); ctx.strokeStyle = light(p.color) ? rgba(INK, 0.35) : 'rgba(255,248,230,0.55)'; ctx.lineWidth = 1; ctx.stroke(); }
+    icon(ctx, kind, cx, cy, r * 0.56, light(p.color) ? INK : '#fbf4e2', Math.max(1, r * 0.16));
+    if (small) return;
+    if (U.unique) { // a people's own unit: a gold notch
+      ctx.beginPath(); ctx.arc(cx, cy, r, -Math.PI * 0.45, -Math.PI * 0.05); ctx.strokeStyle = '#c8a040'; ctx.lineWidth = 3; ctx.stroke();
+    }
+    if (u.vet) { ctx.fillStyle = '#d8a82a'; ctx.strokeStyle = INK; ctx.lineWidth = 0.8; star(ctx, cx - r * 0.95, cy - r * 0.85, Math.max(3, r * 0.34)); ctx.fill(); ctx.stroke(); }
     const mh = g.maxHp(u);
     if (u.hp < mh) {
-      const bw = rad * 1.8;
-      ctx.fillStyle = '#300'; ctx.fillRect(x - bw / 2, cy - rad - 6, bw, 4);
-      ctx.fillStyle = u.hp / mh > 0.5 ? '#6f6' : u.hp / mh > 0.25 ? '#fc4' : '#f44';
-      ctx.fillRect(x - bw / 2, cy - rad - 6, bw * u.hp / mh, 4);
+      const bw = r * 1.9, f = u.hp / mh;
+      ctx.fillStyle = rgba(PAPER, 0.9); ctx.fillRect(cx - bw / 2 - 1, cy + r + 2, bw + 2, 5);
+      ctx.fillStyle = f > 0.5 ? '#5c8a3a' : f > 0.25 ? '#c08a20' : SEAL; ctx.fillRect(cx - bw / 2, cy + r + 3, bw * f, 3);
     }
-    // exhausted indicator
+    // spent for the turn: faded
     if (u.owner === g.current && g.players[u.owner].human && u.mvLeft <= 0 && (u.attacked || g.attackTargets(u).length === 0)) {
-      ctx.fillStyle = 'rgba(0,0,0,0.35)';
-      ctx.beginPath(); ctx.arc(x, cy, rad, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fillStyle = 'rgba(239,228,200,0.5)'; ctx.fill();
     }
+  }
+
+  // What the pointer is over, as card lines: [kind, text], kind 'h' heading, 'n' normal, 'w' warning.
+  tileInfo(i) {
+    const g = this.game, tl = g.tiles[i], T = TERRAIN[tl.t], out = [];
+    const visible = this.revealAll || g.visibleTo(this.viewer, i);
+    const city = g.cityAt(i);
+    const u = visible ? g.unitAt(i) : null;
+    const seeU = u && (this.revealAll || !g.isHiddenFrom(u, this.viewer));
+    if (city) {
+      out.push(['h', `${city.name} · pop. ${city.level}`]);
+      out.push(['n', g.players[city.owner].name + (city.capital ? ', capital' : '')]);
+    }
+    if (seeU) {
+      const U = UNITS[u.type], mine = u.owner === this.viewer;
+      out.push([city ? 'n' : 'h', `${U.name}${u.vet ? ' (veteran)' : ''}${city ? ' in garrison' : ''}`]);
+      out.push(['n', `${mine ? 'Yours' : g.players[u.owner].name} · ${u.hp}/${g.maxHp(u)} hp${mine ? ` · ${Math.max(0, u.mvLeft)}/${U.mv} moves` : ''}`]);
+      if (!mine && u.owner >= 0 && g.atWar(this.viewer, u.owner)) out.push(['w', 'At war with you']);
+    }
+    const bits = [T.name];
+    if (tl.river && !T.water) bits.push('river');
+    if (tl.res) bits.push(RESOURCES[tl.res].name.toLowerCase());
+    out.push([out.length ? 'n' : 'h', bits.join(', ')]);
+    if (tl.imp) out.push(['n', (IMPROVEMENTS[tl.imp]?.name || tl.imp) + (tl.damaged ? ' (damaged)' : '')]);
+    if (!city && tl.owner >= 0) {
+      const oc = tl.ownerCity != null ? g.cityById(tl.ownerCity) : null;
+      out.push(['n', `Land of ${oc ? oc.name : g.players[tl.owner].name}`]);
+      if (oc && g.jobsOn?.() && (oc.owner === this.viewer || this.revealAll)) {
+        const o = g.tileOut(oc, i), f = (n) => Math.round(n * 10) / 10, y = [];
+        if (o.food) y.push(`${f(o.food)} food`);
+        if (o.prod) y.push(`${f(o.prod)} labour`);
+        if (o.good && o.n) y.push(`${f(o.n)} ${STRATEGIC[o.good].name.toLowerCase()}`);
+        const worked = g.jobs(oc).tiles.includes(i);
+        if (y.length) out.push(['n', `${y.join(', ')}${worked ? ' · worked' : ''}`]);
+      }
+    }
+    if (!T.water && T.def !== 1) out.push(['n', `Defence ${T.def > 1 ? '+' : ''}${Math.round((T.def - 1) * 100)}%`]);
+    if (tl.damaged || (tl.owner >= 0 && seeU && u.owner !== tl.owner && g.atWar(u.owner, tl.owner))) {
+      if (!out.some(l => l[0] === 'w')) out.push(['w', 'Occupied or damaged land yields nothing']);
+    }
+    return out;
+  }
+
+  // A small parchment note beside a tile. warn: an action preview, edged in red.
+  drawNote(i, lines, warn) {
+    const ctx = this.ctx, S = this.size;
+    const [x, y] = this.tileCenter(i);
+    const lh = 17, pad = 9;
+    let w = 0;
+    for (const [k, t] of lines) { ctx.font = `${k === 'h' ? 'bold 14px' : '13px'} ${SERIF}`; w = Math.max(w, ctx.measureText(t).width); }
+    w += pad * 2 + 6; const h = lines.length * lh + pad * 1.4;
+    let bx = x + S * 0.95, by = y - h / 2;
+    if (bx + w > this.vw - 8) bx = x - S * 0.95 - w;
+    by = Math.max(56, Math.min(this.vh - h - 8, by));
+    ctx.fillStyle = 'rgba(60,40,20,0.25)'; rrect(ctx, bx + 2, by + 3, w, h, 5); ctx.fill();
+    ctx.fillStyle = PAPER; rrect(ctx, bx, by, w, h, 5); ctx.fill();
+    ctx.strokeStyle = warn ? SEAL : INK; ctx.lineWidth = warn ? 1.6 : 1; ctx.stroke();
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    lines.forEach(([k, t], n) => {
+      ctx.font = `${k === 'h' ? 'bold 14px' : '13px'} ${SERIF}`;
+      ctx.fillStyle = k === 'w' ? SEAL : k === 'h' ? INK : rgba(INK, 0.82);
+      ctx.fillText(t, bx + pad, by + pad * 0.7 + lh / 2 + n * lh);
+    });
+    ctx.textBaseline = 'alphabetic';
   }
 
   drawMinimap(mc) {
     const g = this.game, ctx = mc.getContext('2d');
     const w = mc.width, h = mc.height;
     const sx = w / (g.W + 0.5), sy = h / g.H;
-    ctx.fillStyle = '#0b1622'; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = VELLUM; ctx.fillRect(0, 0, w, h);
     const pl = g.players[this.viewer];
     for (let i = 0; i < g.tiles.length; i++) {
       if (!this.revealAll && !pl.explored[i]) continue;
       const [c, r] = g.cr(i);
       const tl = g.tiles[i];
-      ctx.fillStyle = tl.owner >= 0 ? g.players[tl.owner].color : (this.mapMode === 'terrain' || TERRAIN[tl.t].water ? TERRAIN[tl.t].color : '#3a3f45');
-      if (tl.owner >= 0 && tl.city < 0) ctx.globalAlpha = 0.7;
+      const base = ATLAS[tl.t] || PAPER;
+      ctx.fillStyle = tl.owner >= 0 && !TERRAIN[tl.t].water ? mix(base, mapCol(g.players[tl.owner]), 0.55) : base;
       ctx.fillRect((c + 0.5 * (r & 1)) * sx, r * sy, sx + 0.5, sy + 0.5);
-      ctx.globalAlpha = 1;
-      if (tl.city >= 0) { ctx.fillStyle = '#fff'; ctx.fillRect((c + 0.5 * (r & 1)) * sx - 1, r * sy - 1, sx + 2, sy + 2); }
+      if (tl.city >= 0) { ctx.fillStyle = INK; ctx.fillRect((c + 0.5 * (r & 1)) * sx - 1, r * sy - 1, sx + 2, sy + 2); }
     }
     // viewport
     const [ww, wh] = this.worldSize();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1;
+    ctx.strokeStyle = SEAL; ctx.lineWidth = 1.5;
     const rx = this.camX / ww * w, ry = this.camY / wh * h, rw = this.vw / ww * w, rh = this.vh / wh * h;
     ctx.strokeRect(rx, ry, rw, rh);
     if (g.wrap && rx + rw > w) ctx.strokeRect(rx - w, ry, rw, rh); // the view runs over the seam
@@ -7577,7 +7706,7 @@ function runAITurns() {
 function endTurn() {
   if (busy || !game || game.winner) return;
   if (!game.players[game.current].human) return;
-  sel = null; R.highlights.clear(); R.selected = null;
+  sel = null; R.highlights.clear(); R.selected = null; R.selKind = null;
   game.endTurn();
   beginTurnUI();
 }
@@ -7624,6 +7753,7 @@ function initInput() {
   };
   cv.addEventListener('pointerup', up);
   cv.addEventListener('pointercancel', up);
+  cv.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse' && R.hover != null) { R.hover = null; R.hoverLabel = null; R.dirty = true; } });
   cv.addEventListener('contextmenu', (e) => e.preventDefault());
   cv.addEventListener('wheel', (e) => { e.preventDefault(); R.zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.12 : 1 / 1.12); }, { passive: false });
   window.addEventListener('resize', () => { R.resize(); });
@@ -7706,7 +7836,7 @@ function setMapMode(m) {
 function myTurn() { return game && !busy && !game.winner && game.players[game.current].human && game.current === R.viewer; }
 function selUnit() { return sel?.kind === 'unit' ? game.unitById(sel.id) : null; }
 
-function deselect() { sel = null; R.selected = null; R.highlights.clear(); R.gotoMarks = null; R.hoverLabel = null; refreshPanel(); R.dirty = true; }
+function deselect() { sel = null; R.selected = null; R.selKind = null; R.highlights.clear(); R.gotoMarks = null; R.hoverLabel = null; refreshPanel(); R.dirty = true; }
 
 function onTileClick(i) {
   if (i == null || !game) return;
@@ -7754,13 +7884,20 @@ function onTileClick(i) {
   const unit = game.unitAt(i);
   const city = game.cityAt(i);
   const unitVisible = unit && (watchMode || (game.visibleTo(pid, i) && !game.isHiddenFrom(unit, pid)));
+  // a city's own garrison rides on the city plate, so the city comes first, then the garrison
+  const garrisoned = city && unitVisible && unit.owner === city.owner;
+  if (sel && sel.idx === i && garrisoned) {
+    if (sel.kind === 'city') return select({ kind: 'unit', id: unit.id, idx: i });
+    if (sel.kind === 'unit') return select({ kind: 'tile', idx: i });
+    return select({ kind: 'city', id: city.id, idx: i });
+  }
   if (sel && sel.idx === i) {
     if (sel.kind === 'unit' && city) return select({ kind: 'city', id: city.id, idx: i });
     if (sel.kind === 'unit' || sel.kind === 'city') return select({ kind: 'tile', idx: i });
     if (sel.kind === 'tile' && unitVisible) return select({ kind: 'unit', id: unit.id, idx: i });
     if (sel.kind === 'tile' && city) return select({ kind: 'city', id: city.id, idx: i });
   }
-  if (unitVisible) return select({ kind: 'unit', id: unit.id, idx: i });
+  if (unitVisible && !garrisoned) return select({ kind: 'unit', id: unit.id, idx: i });
   if (city) return select({ kind: 'city', id: city.id, idx: i });
   select({ kind: 'tile', idx: i });
 }
@@ -7778,6 +7915,7 @@ function afterAction(u, res) {
 function select(s) {
   sel = s;
   R.selected = s.idx;
+  R.selKind = s.kind;
   R.highlights.clear();
   if (s.kind === 'unit') {
     const u = game.unitById(s.id);
@@ -7854,8 +7992,10 @@ function updateTopbar() {
   $('ucount').textContent = `${game.unitCount(pl.id)}/${game.unitCap(pl.id)}`;
   const mine = myTurn();
   $('btnEnd').disabled = !mine;
-  $('btnEnd').textContent = busy ? 'Other tribes moving…' : game.winner ? 'Game over' : 'End Turn';
+  const waiting = mine ? game.units.filter(u => u.owner === R.viewer && u.mvLeft > 0 && !u.acted && u.goto == null).length : 0;
   const idle = mine && game.units.some(u => u.owner === R.viewer && (u.mvLeft > 0 && !u.acted));
+  $('btnEnd').innerHTML = busy ? 'Other tribes moving…' : game.winner ? 'Game over'
+    : `End Turn${waiting ? `<small>${waiting} unit${waiting > 1 ? 's' : ''} waiting · Space for next</small>` : '<small>all orders given</small>'}`;
   $('btnEnd').classList.toggle('ready', mine && !idle);
 }
 
